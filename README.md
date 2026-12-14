@@ -10,7 +10,7 @@
 > **cuckcoding** 给你留了房间里最好的位置：每一次敲键，每一个它没问你就上了手的文件。打错字是故意演出来的，演给你看。
 > 献给喜欢在一旁看着的 vibe coder。
 
-*(demo GIF goes here)*
+![cuckcoding demo](assets/demo.gif)
 
 ## Install
 
