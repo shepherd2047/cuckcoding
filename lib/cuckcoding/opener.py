@@ -54,7 +54,9 @@ def build_commands(platform, exe, which=shutil.which):
         cmds = []
         if which("wt"):
             cmds.append(["wt", "new-tab", "cmd", "/k", exe])
-        cmds.append(["cmd", "/c", "start", "cuckcoding", "cmd", "/k", exe])
+        # `start` takes the first QUOTED argument as the window title; a bare word would be run as a program,
+        # so the title needs a space (subprocess quotes it) or Windows pops "cannot find 'cuckcoding'"
+        cmds.append(["cmd", "/c", "start", "cuckcoding viewer", "cmd", "/k", exe])
         return cmds
     cmds = []
     for t, pre in (("x-terminal-emulator", ["-e"]), ("gnome-terminal", ["--"]), ("konsole", ["-e"]),
@@ -67,6 +69,8 @@ def build_commands(platform, exe, which=shutil.which):
 def main(args, platform=None, runner=None):
     platform = platform or sys.platform
     run = runner or (lambda argv: subprocess.run(argv, capture_output=True, timeout=30).returncode)
+    if runner is None and os.environ.get("CUCKCODING_NO_WINDOW"):  # tests: never reach the real desktop
+        run = lambda argv: 1  # noqa: E731
     exe = exe_path(platform)
     for argv in build_commands(platform, exe):
         try:

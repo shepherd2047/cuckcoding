@@ -93,14 +93,18 @@ class TypingTest(Sandbox):
     def replay(self, ev):
         evf = os.path.join(self.tmp, "events.jsonl")
         dump = os.path.join(self.tmp, "dump.txt")
-        open(evf, "w").write(json.dumps(ev) + "\n")
+        with open(evf, "w", encoding="utf-8") as f:
+            f.write(json.dumps(ev, ensure_ascii=False) + "\n")
         env = dict(os.environ, CUCKCODING_EVENTS=evf, CUCKCODING_REPLAY="5", CUCKCODING_SPEED="60",
                    CUCKCODING_DUMP=dump, CUCKCODING_DEBUG=os.path.join(self.tmp, "dbg.log"))
         subprocess.run([self.nvim, "--headless", "-n", "-u", os.path.join(LIB, "typing.lua")],
                        env=env, timeout=90, capture_output=True)
         self.assertTrue(os.path.exists(dump), "nvim never dumped; debug: " + (
             open(env["CUCKCODING_DEBUG"]).read() if os.path.exists(env["CUCKCODING_DEBUG"]) else "none"))
-        return open(dump).read()
+        with open(dump, encoding="utf-8", newline="") as f:  # newline="": a stray "\r" must stay visible
+            out = f.read()
+        self.assertNotIn("\r", out)
+        return out
 
     def test_write_buffer_equals_content(self):
         import time
@@ -112,9 +116,22 @@ class TypingTest(Sandbox):
         import time
         f = os.path.join(self.tmp, "target.py")
         final = "import os\n\ndef g():\n    return 'new value'\n\nprint(g())\n"
-        open(f, "w").write(final)
+        with open(f, "w", encoding="utf-8") as fh:
+            fh.write(final)
         out = self.replay({"ts": time.time(), "agent": "t", "tool": "Edit", "file": f,
                            "old": "    return 'old'", "new": "    return 'new value'", "replace_all": False})
+        self.assertEqual(out.rstrip("\n"), final.rstrip("\n"))
+
+    def test_crlf_file_has_no_carriage_returns_in_buffer(self):
+        import time
+        f = os.path.join(self.tmp, "crlf.py")
+        final = "import os\n\ndef g():\n    return 'new value'\n\nprint(g())\n"
+        with open(f, "w", encoding="utf-8", newline="\r\n") as fh:  # a Windows (CRLF) file on every OS
+            fh.write(final)
+        out = self.replay({"ts": time.time(), "agent": "t", "tool": "Edit", "file": f,
+                           "old": "    return 'old'", "new": "    return 'new value'", "replace_all": False})
+        self.assertEqual(out.rstrip("\n"), final.rstrip("\n"))
+        out = self.replay({"ts": time.time(), "agent": "t", "tool": "Write", "file": f, "content": final.replace("\n", "\r\n")})
         self.assertEqual(out.rstrip("\n"), final.rstrip("\n"))
 
 

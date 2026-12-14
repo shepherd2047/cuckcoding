@@ -16,7 +16,7 @@ def nvim_cmd():
 
 def watcher_pid():
     try:
-        with open(common.pid_path()) as f:
+        with open(common.pid_path(), encoding="utf-8") as f:
             pid = int(f.read().strip())
         return pid if common.pid_alive(pid) else None
     except Exception:
@@ -65,7 +65,7 @@ def start_watcher():
         kw["start_new_session"] = True
     p = subprocess.Popen([sys.executable, "-I", os.path.join(LIB, "cc.py"), "watch"],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kw)
-    with open(common.pid_path(), "w") as f:
+    with open(common.pid_path(), "w", encoding="utf-8") as f:
         f.write(str(p.pid))
     return p.pid
 
@@ -140,7 +140,7 @@ def typing(args):
         banner = None
         if force_demo or auto:
             try:
-                with open(first_run_path(), "w") as f:
+                with open(first_run_path(), "w", encoding="utf-8") as f:
                     f.write("1\n")
             except OSError:
                 pass

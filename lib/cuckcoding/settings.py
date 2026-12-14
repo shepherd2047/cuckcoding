@@ -238,7 +238,7 @@ def _find(data):
 
 def _manifest():
     try:
-        with open(common.manifest_path()) as f:
+        with open(common.manifest_path(), encoding="utf-8") as f:
             m = json.load(f)
         return m if isinstance(m, dict) else {}
     except Exception:

@@ -93,7 +93,7 @@ def log_error(msg):
 
 def load_seen():
     try:
-        with open(common.seen_path()) as f:
+        with open(common.seen_path(), encoding="utf-8") as f:
             seen = OrderedDict()
             for x in f:
                 x = x.strip()

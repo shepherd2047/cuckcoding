@@ -76,10 +76,17 @@ class DemoTests(Sandbox):
 
     def test_marker_and_flags_with_fake_nvim(self):
         log = os.path.join(self.tmp, "nvim.log")
-        fake = os.path.join(self.tmp, "fakenvim")
-        open(fake, "w").write('#!/bin/sh\n[ "$1" = "--version" ] && { echo "NVIM v0.10.0"; exit 0; }\necho "banner=$CUCKCODING_BANNER dump=$CUCKCODING_DUMP replay=$CUCKCODING_REPLAY" >> "%s"\n'
-                              '[ -n "$CUCKCODING_DUMP" ] && echo x > "$CUCKCODING_DUMP"\nexit 0\n' % log)
-        os.chmod(fake, 0o755)
+        if os.name == "nt":  # Windows cannot run a #! script: same fake as a batch file
+            fake = os.path.join(self.tmp, "fakenvim.cmd")
+            with open(fake, "w") as f:
+                f.write('@echo off\nif "%%~1"=="--version" (echo NVIM v0.10.0& exit /b 0)\n'
+                        '>> "%s" echo banner=%%CUCKCODING_BANNER%% dump=%%CUCKCODING_DUMP%% replay=%%CUCKCODING_REPLAY%%\n'
+                        'if defined CUCKCODING_DUMP echo x> "%%CUCKCODING_DUMP%%"\nexit /b 0\n' % log)
+        else:
+            fake = os.path.join(self.tmp, "fakenvim")
+            open(fake, "w").write('#!/bin/sh\n[ "$1" = "--version" ] && { echo "NVIM v0.10.0"; exit 0; }\necho "banner=$CUCKCODING_BANNER dump=$CUCKCODING_DUMP replay=$CUCKCODING_REPLAY" >> "%s"\n'
+                                  '[ -n "$CUCKCODING_DUMP" ] && echo x > "$CUCKCODING_DUMP"\nexit 0\n' % log)
+            os.chmod(fake, 0o755)
         env = dict(os.environ, CUCKCODING_NVIM=fake, TMPDIR=self.tmp, CUCKCODING_HOME=self.data)
 
         def run(*a):
@@ -88,7 +95,7 @@ class DemoTests(Sandbox):
         run()
         lines = open(log).read().splitlines()
         self.assertEqual(len(lines), 2)  # demo phase + normal phase
-        self.assertIn("dump=/", lines[0])
+        self.assertIn("dump=" + self.tmp, lines[0])  # the demo's throwaway dir under TMPDIR
         self.assertIn("Demo over", lines[1])
         self.assertTrue(os.path.exists(os.path.join(self.data, "first_run_done")))
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "cuckcoding-demo")))
@@ -119,8 +126,11 @@ class DemoTests(Sandbox):
         self.assertTrue(os.path.exists(dump))
         self.assertNotIn("ERROR", open(dbg).read())
         # last processed event is the hello.py closing comment
-        self.assertEqual(open(dump, encoding="utf-8").read().rstrip("\n"),
-                         open(files[0], encoding="utf-8").read().rstrip("\n"))
+        with open(dump, encoding="utf-8", newline="") as f:  # newline="": a "\r" (^M) in the buffer must show up
+            out = f.read()
+        self.assertNotIn("\r", out)
+        with open(files[0], encoding="utf-8") as f:
+            self.assertEqual(out.rstrip("\n"), f.read().rstrip("\n"))
 
 
 class OpenTests(Sandbox):
@@ -134,7 +144,8 @@ class OpenTests(Sandbox):
     def test_windows_commands(self):
         c = opener.build_commands("win32", r"C:\x\cuckcoding.cmd", which=lambda n: "wt.exe" if n == "wt" else None)
         self.assertEqual(c[0], ["wt", "new-tab", "cmd", "/k", r"C:\x\cuckcoding.cmd"])
-        self.assertEqual(c[1], ["cmd", "/c", "start", "cuckcoding", "cmd", "/k", r"C:\x\cuckcoding.cmd"])
+        self.assertEqual(c[1], ["cmd", "/c", "start", "cuckcoding viewer", "cmd", "/k", r"C:\x\cuckcoding.cmd"])
+        self.assertIn('start "cuckcoding viewer" cmd', subprocess.list2cmdline(c[1]))  # quoted = title, not program
         c = opener.build_commands("win32", "cuckcoding", which=lambda n: None)
         self.assertEqual(c[0][:3], ["cmd", "/c", "start"])
 

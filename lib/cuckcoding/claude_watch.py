@@ -19,7 +19,7 @@ def hook_main():
     """PostToolUse hook: JSON on stdin -> events. Never raises, never prints."""
     try:
         raw = sys.stdin.buffer.read() if hasattr(sys.stdin, "buffer") else sys.stdin.read().encode()
-        d = json.loads(raw.decode("utf-8", "replace"))
+        d = json.loads(raw.decode("utf-8-sig", "replace"))  # -sig: Windows PowerShell pipes prepend a BOM
         ti = d.get("tool_input") or {}
         tool = d.get("tool_name", "?")
         if tool == "Bash":  # shell commands: snapshot before, diff after (Pre/PostToolUse)
@@ -94,7 +94,7 @@ class ClaudeAdapter(FollowAdapter):
             return self._labels[path]
         lab = None
         try:
-            with open(path[:-6] + ".meta.json") as f:
+            with open(path[:-6] + ".meta.json", encoding="utf-8") as f:
                 m = json.load(f)
             desc = (m.get("description") or m.get("agentType") or "").strip()
             lab = "sub:%s [%s]" % (desc[:30], (agent_id or "")[:6]) if desc else None
