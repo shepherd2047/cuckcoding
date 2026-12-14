@@ -96,7 +96,7 @@ rm -rf "$APP"
 mkdir -p "$APP"
 cp -R "$SRC/bin" "$SRC/lib" "$APP/"
 find "$APP" -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null || true
-chmod +x "$APP/bin/cuckcoding" "$APP/lib/hook.sh"
+chmod +x "$APP/bin/cuckcoding"
 say "installed files to $APP"
 
 # ---- put on PATH -----------------------------------------------------------

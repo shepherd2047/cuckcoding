@@ -27,14 +27,14 @@ h = sys.argv[1]
 d = json.load(open(h + "/.claude/settings.json"))
 assert d["theme"] == "dark"
 cmds = [x["command"] for g in d["hooks"]["PostToolUse"] for x in g["hooks"]]
-assert "echo mine" in cmds and any(c.endswith("cuckcoding/app/lib/hook.sh") for c in cmds), cmds
+assert "echo mine" in cmds and any(c.endswith("cuckcoding/app/lib/hook.py\"") for c in cmds), cmds
 assert len([c for c in cmds if "cuckcoding" in c]) == 1
 assert "codex" in open(h + "/.cuckcoding/adapters").read()
 EOF
 
 # 2. hook works for real through the installed path
-HOOK="$H/.cuckcoding/app/lib/hook.sh"
-echo '{"tool_name":"Write","tool_input":{"file_path":"/tmp/x","content":"hi"}}' | "$HOOK"
+HOOK="$H/.cuckcoding/app/lib/hook.py"
+echo '{"tool_name":"Write","tool_input":{"file_path":"/tmp/x","content":"hi"}}' | python3 "$HOOK"
 grep -q '"tool": "Write"' "$H/.cuckcoding/events.jsonl" || fail "hook produced no event"
 
 # 3. idempotent re-install

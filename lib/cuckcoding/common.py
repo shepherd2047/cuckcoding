@@ -66,13 +66,57 @@ def lines(s):
     return (s or "").splitlines()
 
 
+IS_WIN = os.name == "nt"
+
+
+def _under(p, d):
+    """Return the part of p below dir d (either slash style), or None."""
+    d = d.rstrip("/\\")
+    if not d:
+        return None
+    a, b = (p.lower(), d.lower()) if IS_WIN else (p, d)
+    for sep in ("/", "\\"):
+        if a.startswith(b + sep):
+            return p[len(d) + 1:]
+    return None
+
+
 def short(p, cwd=""):
-    if cwd and p.startswith(cwd.rstrip("/") + "/"):
-        return p[len(cwd.rstrip("/")) + 1:]
+    if cwd:
+        r = _under(p, cwd)
+        if r is not None:
+            return r
     h = home()
-    if p == h or p.startswith(h + "/"):
-        return "~" + p[len(h):]
-    return p
+    if p == h:
+        return "~"
+    r = _under(p, h)
+    return "~/" + r if r is not None else p
+
+
+def pid_alive(pid):
+    """Is a process with this pid running? No os.kill(pid, 0) on Windows (it would kill)."""
+    import subprocess
+    try:
+        if IS_WIN:
+            out = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid, "/NH", "/FO", "CSV"],
+                                 capture_output=True, timeout=15).stdout.decode("utf-8", "replace")
+            return ('"%d"' % pid) in out
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+
+def kill_pid(pid):
+    import subprocess
+    try:
+        if IS_WIN:
+            subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=15)
+        else:
+            import signal
+            os.kill(pid, signal.SIGTERM)
+    except Exception:
+        pass
 
 
 def colorize(l):
@@ -124,7 +168,7 @@ def append(path, text):
             os.replace(path, path + ".1")
     except OSError:
         pass
-    with open(path, "a", encoding="utf-8") as f:
+    with open(path, "a", encoding="utf-8", newline="") as f:
         f.write(text)
 
 

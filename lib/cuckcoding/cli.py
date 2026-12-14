@@ -15,7 +15,46 @@ SAMPLE = {"tool_name": "Write", "cwd": "/tmp", "tool_input": {"file_path": "/tmp
 
 
 def bin_dir():
-    return os.environ.get("CUCKCODING_BIN_DIR") or os.path.join(common.home(), ".local", "bin")
+    if os.environ.get("CUCKCODING_BIN_DIR"):
+        return os.environ["CUCKCODING_BIN_DIR"]
+    if common.IS_WIN:
+        return os.path.join(common.data_dir(), "bin")
+    return os.path.join(common.home(), ".local", "bin")
+
+
+def _norm(p):
+    return os.path.normcase(os.path.normpath(p))
+
+
+def user_path(add=None, remove=None):
+    """Windows: edit the persistent user PATH (HKCU\\Environment). Skipped when CUCKCODING_NO_PATH is set."""
+    if not common.IS_WIN or os.environ.get("CUCKCODING_NO_PATH"):
+        return "skipped"
+    import winreg
+    sub = os.environ.get("CUCKCODING_REG_KEY") or "Environment"  # override is for tests only
+    key = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, sub, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE)
+    try:
+        try:
+            cur, typ = winreg.QueryValueEx(key, "Path")
+        except OSError:
+            cur, typ = "", winreg.REG_EXPAND_SZ
+        parts = [p for p in cur.split(";") if p]
+        if remove:
+            parts = [p for p in parts if _norm(p) != _norm(remove)]
+        if add and not any(_norm(p) == _norm(add) for p in parts):
+            parts.append(add)
+        new = ";".join(parts)
+        if new != cur:
+            winreg.SetValueEx(key, "Path", 0, typ, new)
+            if sub == "Environment":
+                try:  # tell Explorer so new terminals see it
+                    import ctypes
+                    ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x1A, 0, "Environment", 2, 3000, None)
+                except Exception:
+                    pass
+        return "ok"
+    finally:
+        winreg.CloseKey(key)
 
 
 def nvim_cmd():
@@ -34,26 +73,9 @@ def nvim_version():
         return None
 
 
-def watcher_pid():
-    try:
-        pid = int(open(common.pid_path()).read().strip())
-        os.kill(pid, 0)
-        return pid
-    except Exception:
-        return None
-
-
 def stop_watcher():
-    pid = watcher_pid()
-    if pid:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
-    try:
-        os.remove(common.pid_path())
-    except OSError:
-        pass
+    from . import viewer
+    viewer.stop_watcher(viewer.watcher_pid())
 
 
 def cmd_setup():
@@ -76,6 +98,8 @@ def cmd_setup():
         print("codex: ~/.codex not found, skipping")
     with open(common.adapters_path(), "w") as f:
         f.write("".join(n + "\n" for n in names))
+    if common.IS_WIN:
+        print("PATH: user PATH %s (%s)" % (user_path(add=bin_dir()), bin_dir()))
     return 0
 
 
@@ -104,7 +128,7 @@ def cmd_doctor():
         ok("neovim %d.%d" % nv)
     app = common.app_dir()
     lib = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    for f in ("cc.py", "hook.sh", "typing.lua", os.path.join("cuckcoding", "cli.py")):
+    for f in ("cc.py", "hook.py", "typing.lua", os.path.join("cuckcoding", "cli.py")):
         if not os.path.exists(os.path.join(lib, f)):
             fail("missing " + os.path.join(lib, f))
     ok("files present in %s" % lib)
@@ -122,7 +146,7 @@ def cmd_doctor():
         env = dict(os.environ, CUCKCODING_HOME=tmp)
         env.pop("CUCKCODING_EVENTS", None)
         env.pop("CUCKCODING_LOG", None)
-        subprocess.run(["sh", os.path.join(lib, "hook.sh")], input=json.dumps(SAMPLE).encode(), env=env, timeout=15)
+        subprocess.run([sys.executable, os.path.join(lib, "hook.py")], input=json.dumps(SAMPLE).encode(), env=env, timeout=15)
         evs = common.read_events(os.path.join(tmp, "events.jsonl"))
         if len(evs) == 1 and evs[0].get("tool") == "Write":
             ok("hook script turns tool JSON into an event")
@@ -156,10 +180,10 @@ def cmd_doctor():
     else:
         warn("no ~/.codex: Codex adapter inactive")
     ok("adapters enabled: %s" % (", ".join(common.enabled_adapters()) or "none (use watch-git)"))
-    if bin_dir() in os.environ.get("PATH", "").split(os.pathsep):
+    if any(_norm(p) == _norm(bin_dir()) for p in os.environ.get("PATH", "").split(os.pathsep) if p):
         ok("%s is on PATH" % bin_dir())
     else:
-        warn("%s is not on PATH; add: export PATH=\"%s:$PATH\"" % (bin_dir(), bin_dir()))
+        warn("%s is not on PATH%s" % (bin_dir(), " (open a new terminal)" if common.IS_WIN else "; add: export PATH=\"%s:$PATH\"" % bin_dir()))
     print("doctor: %s" % ("all good" if not bad[0] else "%d problem(s)" % bad[0]))
     return 1 if bad[0] else 0
 
@@ -171,7 +195,9 @@ def cmd_uninstall():
         print("  claude hook: " + settings.uninstall())
     except Exception as e:
         print("  claude hook: error %s" % e)
-    link = os.path.join(bin_dir(), "cuckcoding")
+    if common.IS_WIN:
+        print("  user PATH: " + user_path(remove=bin_dir()))
+    link = os.path.join(bin_dir(), "cuckcoding.cmd" if common.IS_WIN else "cuckcoding")
     try:
         if os.path.islink(link) and common.data_dir() in os.path.realpath(link) or \
                 (os.path.isfile(link) and common.data_dir() in open(link).read()):
@@ -182,7 +208,13 @@ def cmd_uninstall():
     d = common.data_dir()
     if os.path.isdir(d):
         shutil.rmtree(d, ignore_errors=True)
-        print("  removed " + d)
+        if os.path.isdir(d) and common.IS_WIN:  # shim still open by the calling cmd.exe: finish after we exit
+            subprocess.Popen('cmd /c ping -n 3 127.0.0.1 >nul & rmdir /s /q "%s"' % d, shell=True,
+                             creationflags=0x08000000 | 0x00000008, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            print("  removing %s in a moment" % d)
+        else:
+            print("  removed " + d)
     print("done. Nothing of cuckcoding is left.")
     return 0
 
@@ -209,9 +241,18 @@ def cmd_clear():
 
 def main(argv):
     if not argv:
-        print("usage: cuckcoding [diff|clear|doctor|uninstall|watch-git DIR|--replay N]")
-        return 2
+        from . import viewer
+        return viewer.typing([])
+    if argv[0] in ("-h", "--help", "help"):
+        print("usage: cuckcoding [--replay N | diff [--replay N] | clear | doctor | uninstall | watch-git DIR | version]")
+        return 0
     c, rest = argv[0], argv[1:]
+    if c in ("diff",):
+        from . import viewer
+        return viewer.diff(rest)
+    if c in ("type", "--replay"):
+        from . import viewer
+        return viewer.typing(argv[1:] if c == "type" else argv)
     if c == "hook":
         from .claude_watch import hook_main
         return hook_main()

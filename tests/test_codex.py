@@ -31,7 +31,7 @@ class CodexTest(Sandbox):
         from cuckcoding.codex import parse_patch
         recs = parse_patch(PATCH, "/w")
         self.assertEqual([r["tool"] for r in recs], ["Write", "Edit", "Edit"])
-        self.assertEqual(recs[0]["file"], "/w/src/new.py")
+        self.assertEqual(recs[0]["file"], os.path.normpath("/w/src/new.py"))
         self.assertEqual(recs[0]["content"], "def hello():\n    return 1\n")
         self.assertEqual(recs[1]["old"], "    a = 1\n    b = 2\n    return a")
         self.assertEqual(recs[1]["new"], "    a = 1\n    b = 3\n    c = 4\n    return a")
@@ -73,8 +73,8 @@ class CodexTest(Sandbox):
         ev = self.events()
         self.assertEqual(len(ev), 3 + 1 + 2)
         self.assertEqual(ev[0]["agent"], "codex")
-        self.assertEqual(ev[0]["file"], "/w/src/new.py")
-        self.assertEqual(ev[3]["file"], "/other/z.txt")
+        self.assertEqual(ev[0]["file"], os.path.normpath("/w/src/new.py"))
+        self.assertEqual(ev[3]["file"], os.path.normpath("/other/z.txt"))
         self.assertEqual((ev[4]["old"], ev[4]["new"]), ("keep\nold", "keep\nnew"))
         self.assertNotIn("nope", self.log())
 

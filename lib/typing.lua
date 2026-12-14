@@ -24,7 +24,8 @@ vim.o.tabstop = 4
 vim.o.shiftwidth = 4
 
 local uv = vim.uv or vim.loop
-local HOME = os.getenv("HOME") or ""
+local HOME = (uv.os_homedir and uv.os_homedir()) or os.getenv("HOME") or os.getenv("USERPROFILE") or ""
+HOME = HOME:gsub("\\", "/")
 local DATA = os.getenv("CUCKCODING_HOME") or (HOME .. "/.cuckcoding")
 local EVENTS = os.getenv("CUCKCODING_EVENTS") or (DATA .. "/events.jsonl")
 local DEBUG = os.getenv("CUCKCODING_DEBUG")
@@ -64,7 +65,8 @@ local last_activity = uv.hrtime()
 local showing_idle = false
 
 local function short(p)
-  if HOME ~= "" and (p == HOME or p:sub(1, #HOME + 1) == HOME .. "/") then return "~" .. p:sub(#HOME + 1) end
+  local q = p:gsub("\\", "/")
+  if HOME ~= "" and (q == HOME or q:sub(1, #HOME + 1) == HOME .. "/") then return "~" .. q:sub(#HOME + 1) end
   return p
 end
 

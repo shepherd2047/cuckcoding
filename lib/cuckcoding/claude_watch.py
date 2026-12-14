@@ -18,7 +18,8 @@ _ansi = re.compile(r"\x1b\[[0-9;]*m")
 def hook_main():
     """PostToolUse hook: JSON on stdin -> events. Never raises, never prints."""
     try:
-        d = json.loads(sys.stdin.read())
+        raw = sys.stdin.buffer.read() if hasattr(sys.stdin, "buffer") else sys.stdin.read().encode()
+        d = json.loads(raw.decode("utf-8", "replace"))
         ti = d.get("tool_input") or {}
         tool = d.get("tool_name", "?")
         agent = d.get("agent_type") or ("agent" if d.get("agent_id") else "main")
@@ -52,7 +53,7 @@ def hook_logged(tool, path, ts):
     base = os.path.basename(path)
     lt = time.localtime(ts)
     mine = lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec
-    for ln in _ansi.sub("", t).split("\n"):
+    for ln in _ansi.sub("", t).splitlines():
         m = re.match(r"(\d\d):(\d\d):(\d\d)  (\S.*?)  (\S.*)  (\w+)$", ln)
         if not m or m.group(6) != tool or m.group(4).startswith("sub:"):
             continue

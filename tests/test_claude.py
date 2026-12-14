@@ -1,4 +1,5 @@
 import os
+import sys
 import datetime
 import re
 import json
@@ -11,7 +12,7 @@ from helpers import Sandbox, LIB
 
 class HookTest(Sandbox):
     def fire(self, payload):
-        return subprocess.run(["sh", os.path.join(LIB, "hook.sh")], input=json.dumps(payload).encode(),
+        return subprocess.run([sys.executable, os.path.join(LIB, "hook.py")], input=json.dumps(payload).encode(),
                               capture_output=True, timeout=30)
 
     def test_edit_write_multiedit_notebook(self):
@@ -36,7 +37,7 @@ class HookTest(Sandbox):
         self.assertIn("n.ipynb  NotebookEdit", log)
 
     def test_garbage_is_silent(self):
-        r = subprocess.run(["sh", os.path.join(LIB, "hook.sh")], input=b"not json", capture_output=True, timeout=30)
+        r = subprocess.run([sys.executable, os.path.join(LIB, "hook.py")], input=b"not json", capture_output=True, timeout=30)
         self.assertEqual(r.returncode, 0)
         self.assertEqual(r.stdout + r.stderr, b"")
 

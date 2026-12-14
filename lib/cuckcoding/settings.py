@@ -1,5 +1,6 @@
 """Merge / remove the cuckcoding hook in Claude Code's settings.json (idempotent)."""
 import os
+import re
 import json
 import shutil
 
@@ -13,12 +14,25 @@ def settings_file():
     return os.path.join(common.claude_dir(), "settings.json")
 
 
+def python_cmd():
+    """Interpreter prefix for the hook command, right for this OS."""
+    env = os.environ.get("CUCKCODING_PYTHON")
+    if env:
+        return env
+    if common.IS_WIN:
+        return "py -3" if shutil.which("py") else "python"
+    return "python3"
+
+
 def hook_command():
-    return os.path.join(common.app_dir(), "lib", "hook.sh")
+    p = os.path.join(common.app_dir(), "lib", "hook.py")
+    if common.IS_WIN:
+        p = p.replace("\\", "/")
+    return '%s "%s"' % (python_cmd(), p)
 
 
 def is_ours(cmd):
-    return isinstance(cmd, str) and "cuckcoding" in cmd and cmd.rstrip().endswith("hook.sh")
+    return isinstance(cmd, str) and "cuckcoding" in cmd.lower() and re.search(r'hook\.(py|sh)"?\s*$', cmd) is not None
 
 
 def _load(path):

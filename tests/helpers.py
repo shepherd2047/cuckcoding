@@ -23,6 +23,7 @@ class Sandbox(unittest.TestCase):
             if k.startswith("CUCKCODING_"):
                 del os.environ[k]
         os.environ["HOME"] = self.home
+        os.environ["USERPROFILE"] = self.home  # Windows
         self.data = os.path.join(self.home, ".cuckcoding")
 
     def tearDown(self):
