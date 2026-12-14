@@ -12,7 +12,9 @@ vim.o.writebackup = false
 vim.o.undofile = false
 vim.o.shada = ""
 vim.o.scrolloff = 999 -- keeps the cursor line centered
-vim.o.wrap = false
+vim.o.wrap = true -- narrow side panels: wrap instead of horizontal scroll
+vim.o.linebreak = true
+vim.o.breakindent = true
 vim.o.cursorline = true
 vim.o.showcmd = false
 vim.o.showmode = false
@@ -33,6 +35,8 @@ local REPLAY = tonumber(os.getenv("CUCKCODING_REPLAY") or "")
 local SPEED = math.max(0.1, tonumber(os.getenv("CUCKCODING_SPEED") or "1") or 1)
 local DUMP = os.getenv("CUCKCODING_DUMP")
 local processed = 0
+local DEFAULT_IDLE = "waiting for your agent to do your job…"
+local idle_msg = os.getenv("CUCKCODING_BANNER") or DEFAULT_IDLE
 
 local function dbg(msg)
   if not DEBUG then return end
@@ -72,8 +76,15 @@ end
 
 local function winbar()
   local s
+  local w = vim.api.nvim_win_get_width(win)
   if cur.file == "" then
-    s = "  cuckcoding  (" .. #queue .. " queued)"
+    s = w < 50 and " cuckcoding" or ("  cuckcoding  (" .. #queue .. " queued)")
+  elseif w < 70 then -- narrow panel: short header
+    local base = cur.file:gsub("\\", "/"):match("([^/]+)$") or cur.file
+    local ag = cur.agent
+    if #ag > 14 then ag = ag:sub(1, 13) .. "…" end
+    s = string.format(" %s %s %s", ag, base, cur.tool)
+    if #queue > 0 and w >= 56 then s = s .. " +" .. #queue end
   else
     s = string.format("  %s   %s   %s   (%d queued)", cur.agent, short(cur.file), cur.tool, #queue)
   end
@@ -106,7 +117,7 @@ local function idle_screen()
   vim.bo[buf].syntax = "off"
   local h = vim.api.nvim_win_get_height(win)
   local w = vim.api.nvim_win_get_width(win)
-  local msg = "waiting for your agent to do your job…"
+  local msg = idle_msg
   local pad = math.max(0, math.floor((w - 8 - vim.fn.strdisplaywidth(msg)) / 2))
   local lines = {}
   for _ = 1, math.max(0, math.floor(h / 2) - 1) do lines[#lines + 1] = "" end
@@ -455,6 +466,7 @@ end
 
 local function process(ev)
   last_activity = uv.hrtime()
+  idle_msg = DEFAULT_IDLE
   cur = { agent = ev.agent or "?", file = ev.file or "", tool = ev.tool or "" }
   winbar()
   local ok, err = pcall(function()

@@ -30,14 +30,32 @@ Windows (PowerShell):
 irm https://raw.githubusercontent.com/shepherd2047/cuckcoding/main/install.ps1 | iex
 ```
 
-Needs `python3` and Neovim >= 0.9 (no Python packages, no Neovim plugins). The unix installer offers to install a missing Neovim (`--yes` says yes). On Windows it prints the `winget` commands for a missing Python or Neovim; add `-Yes` to let it run them:
+Linux: should work (install.sh supports apt/dnf/pacman), but hasn't been tested on a real machine yet. Reports welcome.
+
+Needs `python3` (no Python packages). Neovim >= 0.9 is optional: it gives the nicest viewer, and without it cuckcoding uses a built-in plain Python viewer (`cuckcoding --plain` forces it). The unix installer offers to install a missing Neovim (`--yes` says yes). On Windows it prints the `winget` commands for a missing Python or Neovim; add `-Yes` to let it run them:
 `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/shepherd2047/cuckcoding/main/install.ps1))) -Yes`.
 Then, in a **separate terminal**, run `cuckcoding` and go back to watching. (On Windows open a new terminal first so PATH is picked up.)
+
+## Never used a terminal?
+
+Easiest: ask your agent **"open cuckcoding in the terminal panel"** (or just **"open cuckcoding for me"**). It opens the viewer for you, and the first time it plays a short demo so you can see what it does.
+
+Doing it yourself:
+
+- **In your coding app:** look for a Terminal button or panel (VS Code / Cursor: menu View > Terminal, or press Ctrl+`). Type `cuckcoding` and press Enter.
+- **macOS:** press Command+Space, type Terminal, press Return, type `cuckcoding`, press Return.
+- **Windows:** press the Windows key, type Terminal (or PowerShell), press Enter, type `cuckcoding`, press Enter. If Windows says it's not found, close that window and open a new one.
+- **Linux:** press Ctrl+Alt+T, type `cuckcoding`, press Enter.
+
+Put that window next to your agent's window and leave it open. To close it, click into it and press `q`.
 
 ## Use
 
 ```sh
-cuckcoding                 # typing view: edits replayed keystroke by keystroke (q quits)
+cuckcoding                 # typing view: edits replayed keystroke by keystroke (q quits); plays a demo the first time
+cuckcoding open            # open the viewer in a NEW terminal window (an agent can run this for you)
+cuckcoding --plain         # force the built-in Python viewer (used automatically without Neovim)
+cuckcoding demo            # replay the built-in demo any time (--no-demo skips the first-run one)
 cuckcoding --replay 30     # ...starting 30 minutes back
 cuckcoding diff            # plain colored diff stream (no Neovim needed)
 cuckcoding diff --replay 30
@@ -55,6 +73,7 @@ Every source appends JSON events to `~/.cuckcoding/events.jsonl` (`%USERPROFILE%
 |---|---|
 | Claude Code | PostToolUse hook (`python lib/hook.py`) in `~/.claude/settings.json` (merged, backed up, never added twice) plus a watcher that follows subagent transcripts |
 | Codex CLI / desktop | Watcher follows `~/.codex/sessions/**/rollout-*.jsonl` and parses `apply_patch` |
+| Changes made by shell commands (no hook sees them) | Automatic: when `cuckcoding` starts inside a git work tree (or with `--dir <path>`), the watcher also polls `git status` (~1 s) and types out changes nobody else reported, labelled `file change` |
 | Anything else | `cuckcoding watch-git <dir>` |
 
 Python standard library only. Paths are overridable: `CUCKCODING_HOME`, `CUCKCODING_EVENTS`, `CUCKCODING_LOG`, `CUCKCODING_CLAUDE_DIR`, `CUCKCODING_CODEX_DIR`, `CUCKCODING_NVIM`, `CUCKCODING_SPEED`.

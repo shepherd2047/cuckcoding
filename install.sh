@@ -42,7 +42,7 @@ nvim_ok() {
 if nvim_ok; then
   say "neovim ok ($("$NVIM" --version | head -1))"
 elif [ "$NODEPS" = 1 ]; then
-  say "neovim >= 0.9 missing; skipping install (--no-deps). The typing view needs it; 'cuckcoding diff' works without."
+  say "neovim >= 0.9 missing; skipping install (--no-deps). cuckcoding will use its built-in plain viewer instead (works fine)."
 else
   SUDO=""; [ "$(id -u)" = 0 ] || SUDO="sudo "
   if command -v brew >/dev/null 2>&1; then CMD="brew install neovim"
@@ -51,7 +51,7 @@ else
   elif command -v pacman >/dev/null 2>&1; then CMD="${SUDO}pacman -S --noconfirm neovim"
   else CMD=""; fi
   if [ -z "$CMD" ]; then
-    say "neovim >= 0.9 missing and no known package manager found. Install it from https://neovim.io and re-run."
+    say "neovim >= 0.9 missing and no known package manager found. That is fine: cuckcoding will use its built-in plain viewer (Neovim is optional)."
   else
     say "neovim >= 0.9 is missing. I would run: $CMD"
     GO=0
@@ -63,8 +63,8 @@ else
     fi
     if [ "$GO" = 1 ]; then
       say "running: $CMD"
-      sh -c "$CMD" || say "neovim install failed; continuing (diff view still works)"
-      nvim_ok || say "neovim still not >= 0.9 (distro packages can be old; see https://neovim.io)"
+      sh -c "$CMD" || say "neovim install failed; continuing with the built-in plain viewer"
+      nvim_ok || say "neovim still not >= 0.9 (distro packages can be old); using the built-in plain viewer"
     else
       say "skipped. Run it yourself: $CMD"
     fi
@@ -112,4 +112,18 @@ esac
 export CUCKCODING_HOME="$DATA" CUCKCODING_APP="$APP" CUCKCODING_BIN_DIR="$BINDIR"
 python3 -I "$APP/lib/cc.py" setup
 python3 -I "$APP/lib/cc.py" doctor || say "doctor reported problems (see above)"
-say "done. In a separate terminal, run:  cuckcoding"
+say "done."
+cat <<MSG
+
+Next step: open the viewer. Easiest: ask your coding agent "open cuckcoding for me".
+Or do it yourself:
+  - in your coding app: open its Terminal panel (VS Code / Cursor: menu View > Terminal), type  cuckcoding  and press Enter
+  - macOS: press Command+Space, type Terminal, press Return, type  cuckcoding , press Return
+  - Linux: press Ctrl+Alt+T, type  cuckcoding , press Enter
+It first plays a short demo by itself. Put that window next to your agent's window and leave it open. Press q in it to close.
+MSG
+if [ "$YES" != 1 ] && [ -t 0 ] && [ -t 1 ]; then
+  printf "Open it now in a new window? [Y/n] "
+  read -r ans || ans=n
+  case "$ans" in n|N|no|NO) ;; *) python3 -I "$APP/lib/cc.py" open || true ;; esac
+fi

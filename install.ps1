@@ -52,7 +52,7 @@ if (-not $py) {
 if (Nvim-Ok) { Say "neovim ok" }
 else {
   Offer-Winget 'Neovim >= 0.9' 'winget install -e --id Neovim.Neovim'
-  if (-not (Nvim-Ok)) { Say "Neovim not on PATH yet (a new terminal may be needed). 'cuckcoding diff' works without it." }
+  if (-not (Nvim-Ok)) { Say "Neovim not available: that is fine, cuckcoding will use its built-in plain viewer." }
 }
 
 # ---- locate sources ----------------------------------------------------------
@@ -95,4 +95,15 @@ $env:CUCKCODING_PYTHON = if ($py.Name -eq 'py') { 'py -3' } else { $py.Name }
 & $py.Exe @($py.Pre) -I (Join-Path $App 'lib\cc.py') doctor
 if ($LASTEXITCODE -ne 0) { Say "doctor reported problems (see above)" }
 if ($Tmp) { Remove-Item -Recurse -Force $Tmp -ErrorAction SilentlyContinue }
-Say "done. Open a NEW terminal, then in a separate terminal from your agent run:  cuckcoding"
+Say "done."
+Write-Host ""
+Write-Host "Next step: open the viewer. Easiest: ask your coding agent: open cuckcoding for me"
+Write-Host "Or do it yourself:"
+Write-Host "  - in your coding app: open its Terminal panel (VS Code / Cursor: menu View > Terminal), type  cuckcoding  and press Enter"
+Write-Host "  - or press the Windows key, type Terminal (or PowerShell), press Enter, type  cuckcoding , press Enter"
+Write-Host "    (if Windows says it's not found, close that window and open a new one)"
+Write-Host "It first plays a short demo by itself. Put that window next to your agent's window and leave it open. Press q in it to close."
+if (-not $Yes -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+  $ans = Read-Host "Open it now in a new window? [Y/n]"
+  if ($ans -notmatch '^(n|no)$') { & $py.Exe @($py.Pre) -I (Join-Path $App 'lib\cc.py') open }
+}

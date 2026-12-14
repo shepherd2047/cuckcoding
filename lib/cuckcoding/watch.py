@@ -98,13 +98,37 @@ def build_adapters(names):
     return ads
 
 
+MAX_GIT_DIRS = 3
+
+
+def sync_git_dirs(adapters, known):
+    """Start a GitAdapter for each work tree listed in watch_dirs (added by the viewer); never more than a few."""
+    try:
+        with open(common.watch_dirs_path(), encoding="utf-8") as f:
+            wanted = [x.strip() for x in f if x.strip()]
+    except OSError:
+        return
+    for d in wanted:
+        if d in known or len(known) >= MAX_GIT_DIRS:
+            continue
+        known[d] = True
+        if os.path.isdir(d):
+            try:
+                from .gitwatch import GitAdapter
+                adapters.append(GitAdapter(d))
+            except Exception as e:
+                log_error("git adapter %s: %s" % (d, e))
+
+
 def run(adapters=None, once=False, interval=0.5):
     """Main loop: poll adapters, dedupe by id, emit events."""
     if adapters is None:
         adapters = build_adapters(common.enabled_adapters())
     seen = load_seen()
+    git_dirs = {}
     while True:
         try:
+            sync_git_dirs(adapters, git_dirs)
             recs, ids = [], []
             for a in adapters:
                 for r in a.poll():

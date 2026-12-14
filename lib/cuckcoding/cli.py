@@ -121,9 +121,9 @@ def cmd_doctor():
     (ok if v >= (3, 7) else fail)("python3 %d.%d.%d (need >= 3.7)" % v[:3])
     nv = nvim_version()
     if nv is None:
-        fail("Neovim not found (need >= 0.9); `cuckcoding diff` still works. Install: brew install neovim / apt install neovim")
+        warn("Neovim: missing (using plain viewer). Optional: brew install neovim / apt install neovim / winget install Neovim.Neovim")
     elif nv < (0, 9):
-        fail("Neovim %d.%d is too old (need >= 0.9)" % nv)
+        warn("Neovim %d.%d is too old, need >= 0.9 (using plain viewer)" % nv)
     else:
         ok("neovim %d.%d" % nv)
     app = common.app_dir()
@@ -244,15 +244,21 @@ def main(argv):
         from . import viewer
         return viewer.typing([])
     if argv[0] in ("-h", "--help", "help"):
-        print("usage: cuckcoding [--replay N | diff [--replay N] | clear | doctor | uninstall | watch-git DIR | version]")
+        print("usage: cuckcoding [--replay N | open | demo | --no-demo | --plain | diff [--replay N] | clear | doctor | uninstall | watch-git DIR | version]")
         return 0
     c, rest = argv[0], argv[1:]
     if c in ("diff",):
         from . import viewer
         return viewer.diff(rest)
-    if c in ("type", "--replay"):
+    if c in ("type", "--replay", "--no-demo", "--plain", "--dir"):
         from . import viewer
         return viewer.typing(argv[1:] if c == "type" else argv)
+    if c == "demo":
+        from . import viewer
+        return viewer.typing(["demo"] + rest)
+    if c == "open":
+        from . import opener
+        return opener.main(rest)
     if c == "hook":
         from .claude_watch import hook_main
         return hook_main()

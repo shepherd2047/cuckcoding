@@ -45,6 +45,11 @@ def seen_path():
     return os.path.join(data_dir(), "seen.ids")
 
 
+def watch_dirs_path():
+    """Git work trees the watcher should also follow (one absolute path per line; written by the viewer)."""
+    return os.path.join(data_dir(), "watch_dirs")
+
+
 def adapters_path():
     return os.path.join(data_dir(), "adapters")
 

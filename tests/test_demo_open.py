@@ -1,0 +1,121 @@
+import os
+import sys
+import json
+import shutil
+import subprocess
+import unittest
+
+from helpers import Sandbox, LIB
+
+from cuckcoding import demo, opener  # noqa: E402
+
+
+class DemoTests(Sandbox):
+    def test_events_and_files_consistent(self):
+        d = os.path.join(self.tmp, "dd")
+        os.makedirs(d)
+        events, files = demo.build(d)
+        self.assertGreaterEqual(len(events), 5)
+        self.assertTrue(all(e["agent"] == "cuckcoding demo" for e in events))
+        self.assertIn("This is a demo", events[0]["content"])
+        self.assertIn("lgtm", open(files[0], encoding="utf-8").read())
+        for e in events:
+            if e["tool"] == "Edit":
+                self.assertIn(e["new"], open(e["file"], encoding="utf-8").read())
+        self.assertTrue(open(files[0], encoding="utf-8").read().rstrip().endswith("watching it with you."))
+
+    def test_prepare_cleanup_only_own_files(self):
+        os.environ["TMPDIR"] = self.tmp
+        import tempfile
+        tempfile.tempdir = None
+        try:
+            d, ep = demo.prepare()
+            self.assertTrue(os.path.exists(ep))
+            self.assertTrue(os.path.exists(os.path.join(d, "hello_human.py")))
+            open(os.path.join(d, "foreign.txt"), "w").write("keep me")
+            demo.cleanup(d)
+            self.assertTrue(os.path.exists(os.path.join(d, "foreign.txt")))
+            self.assertFalse(os.path.exists(os.path.join(d, "hello_human.py")))
+            os.remove(os.path.join(d, "foreign.txt"))
+            demo.cleanup(d)
+            self.assertFalse(os.path.exists(d))
+            d, ep = demo.prepare()
+            demo.cleanup(d)
+            self.assertFalse(os.path.exists(d))
+        finally:
+            tempfile.tempdir = None
+
+    def test_marker_and_flags_with_fake_nvim(self):
+        log = os.path.join(self.tmp, "nvim.log")
+        fake = os.path.join(self.tmp, "fakenvim")
+        open(fake, "w").write('#!/bin/sh\n[ "$1" = "--version" ] && { echo "NVIM v0.10.0"; exit 0; }\necho "banner=$CUCKCODING_BANNER dump=$CUCKCODING_DUMP replay=$CUCKCODING_REPLAY" >> "%s"\n'
+                              '[ -n "$CUCKCODING_DUMP" ] && echo x > "$CUCKCODING_DUMP"\nexit 0\n' % log)
+        os.chmod(fake, 0o755)
+        env = dict(os.environ, CUCKCODING_NVIM=fake, TMPDIR=self.tmp, CUCKCODING_HOME=self.data)
+
+        def run(*a):
+            return subprocess.run([sys.executable, "-I", os.path.join(LIB, "cc.py")] + list(a), env=env,
+                                  capture_output=True, timeout=60)
+        run()
+        lines = open(log).read().splitlines()
+        self.assertEqual(len(lines), 2)  # demo phase + normal phase
+        self.assertIn("dump=/", lines[0])
+        self.assertIn("Demo over", lines[1])
+        self.assertTrue(os.path.exists(os.path.join(self.data, "first_run_done")))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "cuckcoding-demo")))
+        os.remove(log)
+        run()  # second start: no demo
+        self.assertEqual(len(open(log).read().splitlines()), 1)
+        os.remove(log)
+        run("demo")  # forced
+        self.assertEqual(len(open(log).read().splitlines()), 2)
+        os.remove(log)
+        os.remove(os.path.join(self.data, "first_run_done"))
+        run("--no-demo")
+        self.assertEqual(len(open(log).read().splitlines()), 1)
+
+    @unittest.skipUnless(shutil.which("nvim"), "nvim missing")
+    def test_demo_in_real_nvim_narrow_panel(self):
+        d = os.path.join(self.tmp, "dd")
+        os.makedirs(d)
+        events, files = demo.build(d)
+        ep = os.path.join(d, "events.jsonl")
+        open(ep, "w", encoding="utf-8").write("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in events))
+        dump = os.path.join(d, "dump.txt")
+        dbg = os.path.join(d, "dbg.log")
+        env = dict(os.environ, CUCKCODING_EVENTS=ep, CUCKCODING_REPLAY="5", CUCKCODING_SPEED="60",
+                   CUCKCODING_DUMP=dump, CUCKCODING_DEBUG=dbg)
+        subprocess.run(["nvim", "--headless", "-n", "--cmd", "set columns=60 lines=20", "-u", os.path.join(LIB, "typing.lua")],
+                       env=env, timeout=120, capture_output=True)
+        self.assertTrue(os.path.exists(dump))
+        self.assertNotIn("ERROR", open(dbg).read())
+        # last processed event is the hello_human.py closing comment
+        self.assertEqual(open(dump, encoding="utf-8").read().rstrip("\n"),
+                         open(files[0], encoding="utf-8").read().rstrip("\n"))
+
+
+class OpenTests(Sandbox):
+    def test_macos_command(self):
+        c = opener.build_commands("darwin", "/a b/cuckcoding")
+        self.assertEqual(len(c), 1)
+        self.assertEqual(c[0][0], "osascript")
+        self.assertIn('do script "\'/a b/cuckcoding\'"', c[0][2])
+        self.assertIn("activate", c[0][4])
+
+    def test_windows_commands(self):
+        c = opener.build_commands("win32", r"C:\x\cuckcoding.cmd", which=lambda n: "wt.exe" if n == "wt" else None)
+        self.assertEqual(c[0], ["wt", "new-tab", "cmd", "/k", r"C:\x\cuckcoding.cmd"])
+        self.assertEqual(c[1], ["cmd", "/c", "start", "cuckcoding", "cmd", "/k", r"C:\x\cuckcoding.cmd"])
+        c = opener.build_commands("win32", "cuckcoding", which=lambda n: None)
+        self.assertEqual(c[0][:3], ["cmd", "/c", "start"])
+
+    def test_linux_commands_and_fallback(self):
+        c = opener.build_commands("linux", "/x/cc", which=lambda n: n if n in ("konsole", "xterm") else None)
+        self.assertEqual(c, [["konsole", "-e", "/x/cc"], ["xterm", "-e", "/x/cc"]])
+        self.assertEqual(opener.build_commands("linux", "/x/cc", which=lambda n: None), [])
+        self.assertEqual(opener.main([], platform="linux", runner=lambda a: 1), 1)  # prints manual steps
+        self.assertEqual(opener.main([], platform="darwin", runner=lambda a: 0), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

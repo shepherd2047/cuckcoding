@@ -7,8 +7,19 @@ import subprocess
 
 from . import common
 
-MAXSIZE = 1024 * 1024
+MAXSIZE = 512 * 1024
 CONTEXT = 1
+IGNORE_DIRS = {".git", "node_modules", "build", "dist", "target", "__pycache__", ".venv", "venv", ".next", ".gradle"}
+
+
+def ignored(rel, root):
+    """Skip build output / vendored dirs and cuckcoding's own data dir."""
+    parts = rel.replace("\\", "/").split("/")
+    if any(p in IGNORE_DIRS for p in parts[:-1]) or parts[-1] == ".git":
+        return True
+    full = os.path.abspath(os.path.join(root, rel))
+    data = os.path.abspath(common.data_dir())
+    return full == data or full.startswith(data + os.sep)
 
 
 def _git(root, *args):
@@ -34,7 +45,7 @@ def dirty_files(root):
 
 def read_text(path):
     try:
-        if os.path.getsize(path) > MAXSIZE:
+        if os.path.islink(path) or os.path.getsize(path) > MAXSIZE:
             return None
         with open(path, "rb") as f:
             b = f.read()
@@ -53,7 +64,7 @@ def head_text(root, rel):
         return ""
 
 
-def diff_recs(old, new, path, ts, cwd):
+def diff_recs(old, new, path, ts, cwd, agent="git"):
     a, b = old.splitlines(True), new.splitlines(True)
     recs = []
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
@@ -62,14 +73,15 @@ def diff_recs(old, new, path, ts, cwd):
         lo, hi = max(0, i1 - CONTEXT), min(len(a), i2 + CONTEXT)
         jlo, jhi = max(0, j1 - CONTEXT), min(len(b), j2 + CONTEXT)
         o, n = "".join(a[lo:hi]).rstrip("\n"), "".join(b[jlo:jhi]).rstrip("\n")
-        recs.append({"ts": ts, "agent": "git", "tool": "Edit", "file": path, "old": o, "new": n,
+        recs.append({"ts": ts, "agent": agent, "tool": "Edit", "file": path, "old": o, "new": n,
                      "replace_all": False, "cwd": cwd, "source": "git"})
     return recs
 
 
 class GitWatcher(object):
-    def __init__(self, root):
+    def __init__(self, root, agent="git"):
         self.root = os.path.abspath(root)
+        self.agent = agent
         self.snap = {}
         self.first = True
 
@@ -78,6 +90,9 @@ class GitWatcher(object):
         dirty = dict(dirty_files(self.root))
         names = set(dirty) | set(self.snap)
         for rel in sorted(names):
+            if ignored(rel, self.root):
+                self.snap.pop(rel, None)
+                continue
             path = os.path.join(self.root, rel)
             cur = read_text(path)
             if cur is None:
@@ -91,18 +106,80 @@ class GitWatcher(object):
             else:
                 prev = "" if dirty.get(rel) else head_text(self.root, rel)
                 if dirty.get(rel):  # untracked new file -> a Write
-                    recs.append({"ts": now, "agent": "git", "tool": "Write", "file": path, "content": cur,
+                    recs.append({"ts": now, "agent": self.agent, "tool": "Write", "file": path, "content": cur,
                                  "cwd": self.root, "source": "git"})
                     self.snap[rel] = cur
                     continue
             if cur != prev:
-                recs += diff_recs(prev, cur, path, now, self.root)
+                recs += diff_recs(prev, cur, path, now, self.root, self.agent)
             if rel in dirty:
                 self.snap[rel] = cur
             else:
                 self.snap.pop(rel, None)
         self.first = False
         return recs
+
+
+HOLD = 2.0     # seconds to wait for a hook/transcript event of the same change before emitting
+RECENT = 10.0  # an event this recent for the same file/text counts as "already emitted"
+
+
+def covered(rec, events):
+    """True if one of `events` (same file) already describes this synthetic record."""
+    for ev in events:
+        if ev.get("file") != rec["file"]:
+            continue
+        if ev.get("tool") == "Write":
+            c = ev.get("content") or ""
+            if rec["tool"] == "Write" and c == rec.get("content"):
+                return True
+            if rec["tool"] == "Edit" and (rec.get("new") or "") in c:
+                return True
+        elif ev.get("tool") == "Edit" and rec["tool"] == "Edit":
+            n, rn = (ev.get("new") or "").strip(), (rec.get("new") or "").strip()
+            if (n and n in rn) or (rn and rn in n):
+                return True
+    return False
+
+
+class GitAdapter(object):
+    """Catches file changes made behind the hook's back (e.g. an agent's shell commands).
+
+    Wraps GitWatcher; holds each change HOLD seconds and drops it if a Write/Edit event for the same text
+    was emitted by another source in the meantime."""
+    name = "file-change"
+
+    def __init__(self, root, events_path=None, interval=1.0):
+        self.w = GitWatcher(root, agent="file change")
+        self.events_path = events_path
+        self.interval = interval
+        self.next = 0.0
+        self.pending = []  # (ready_time, rec)
+
+    def accept(self, rec):
+        return True
+
+    def poll(self):
+        now = time.time()
+        if now >= self.next:
+            self.next = now + self.interval
+            try:
+                for r in self.w.poll():
+                    self.pending.append((now + HOLD, r))
+            except Exception:
+                pass
+        out, keep = [], []
+        for ready, r in self.pending:
+            if ready > now:
+                keep.append((ready, r))
+                continue
+            recent = [e for e in common.read_events(self.events_path)
+                      if e.get("agent") != "file change" and (e.get("ts") or 0) >= r["ts"] - RECENT]
+            if not covered(r, recent):
+                r["ts"] = now
+                out.append(r)
+        self.pending = keep
+        return out
 
 
 def main(args):
