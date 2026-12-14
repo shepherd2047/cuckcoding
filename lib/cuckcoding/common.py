@@ -166,21 +166,91 @@ def render_block(rec):
 
 
 # ---- output --------------------------------------------------------------
+def ensure_private_dir(d):
+    """Create d (0700 on unix; Windows uses the profile's default ACL)."""
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        if not IS_WIN:
+            os.chmod(d, 0o700)
+    except OSError:
+        pass
+
+
+def open_private(path, mode="a"):
+    """open() for text that creates the file 0600 (unix)."""
+    return open(path, mode, encoding="utf-8", newline="", opener=lambda p, f: os.open(p, f, 0o600))
+
+
 def append(path, text):
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    d = os.path.dirname(path) or "."
+    if os.path.abspath(d) == os.path.abspath(data_dir()):
+        ensure_private_dir(d)
+    else:
+        os.makedirs(d, exist_ok=True)
     try:
         if os.path.getsize(path) > MAX_LOG:
             os.replace(path, path + ".1")
     except OSError:
         pass
-    with open(path, "a", encoding="utf-8", newline="") as f:
+    with open_private(path, "a") as f:
         f.write(text)
+    if not IS_WIN:
+        try:
+            if os.stat(path).st_mode & 0o077:
+                os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+MARKER = ".cuckcoding-marker"
+HIDDEN = "(content hidden: sensitive file)"
+_SENSITIVE = ("*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", "credentials*", "secrets*")
+
+
+def is_sensitive(path):
+    """Secrets-looking file names: never store their content."""
+    import fnmatch
+    b = re.split(r"[\\/]", path or "")[-1].lower()
+    if b == ".env" or b.startswith(".env."):
+        return True
+    return any(fnmatch.fnmatch(b, p) for p in _SENSITIVE)
+
+
+def redact(rec):
+    if not is_sensitive(rec.get("file")):
+        return rec
+    r = dict(rec)
+    if r.get("tool") == "Write":
+        r["content"] = HIDDEN
+    elif r.get("tool") == "NotebookEdit":
+        r["new_source"] = HIDDEN
+    else:
+        r["old"], r["new"] = "", HIDDEN
+    return r
+
+
+def write_marker(d):
+    try:
+        ensure_private_dir(d)
+        with open_private(os.path.join(d, MARKER), "w") as f:
+            f.write("cuckcoding owns this directory\n")
+    except OSError:
+        pass
+
+
+def safe_to_remove(d):
+    """rmtree guard: only dirs we created (marker) or the default names."""
+    d = os.path.abspath(d)
+    if os.path.abspath(home()) == d or os.path.dirname(d) == d:
+        return False
+    return os.path.exists(os.path.join(d, MARKER)) or os.path.basename(d) in (".cuckcoding", "app")
 
 
 def emit(recs):
     """Write records to events.jsonl (Write/Edit only) and rendered blocks to edits.log."""
     if not recs:
         return
+    recs = [redact(r) for r in recs]
     ev = [r for r in recs if r.get("tool") in ("Write", "Edit")]
     try:
         if ev:

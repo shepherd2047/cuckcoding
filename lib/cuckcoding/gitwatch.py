@@ -1,6 +1,7 @@
 """Generic fallback: poll a git work tree and emit edits from file changes (any agent)."""
 import os
 import sys
+import stat
 import time
 import difflib
 import subprocess
@@ -43,13 +44,21 @@ def dirty_files(root):
     return files
 
 
-def read_text(path):
+def read_text(path, root=None):
+    """Text of a regular file <= MAXSIZE; never follows symlinks (leaf or, with root, any parent)."""
     try:
-        if os.path.islink(path) or os.path.getsize(path) > MAXSIZE:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAXSIZE:
             return None
-        with open(path, "rb") as f:
-            b = f.read()
-        if b"\0" in b:
+        if root is not None:
+            r = os.path.realpath(root)
+            if not (os.path.realpath(path) + os.sep).startswith(r + os.sep):
+                return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as f:
+            b = f.read(MAXSIZE + 1)
+        if len(b) > MAXSIZE or b"\0" in b:
             return None
         return b.decode("utf-8", "replace")
     except OSError:
@@ -59,15 +68,37 @@ def read_text(path):
 def head_text(root, rel):
     try:
         b = _git(root, "show", "HEAD:" + rel)
+        if len(b) > MAXSIZE:
+            return None
         return b.decode("utf-8", "replace") if b and b"\0" not in b else ""
     except Exception:
         return ""
 
 
+MAX_MATRIX = 1500000  # lines_a * lines_b above which we do not run SequenceMatcher
+
+
+def _opcodes(a, b):
+    """Opcodes for line lists; trims common head/tail first and falls back to one coarse hunk when big."""
+    p = 0
+    while p < len(a) and p < len(b) and a[p] == b[p]:
+        p += 1
+    s = 0
+    while s < len(a) - p and s < len(b) - p and a[len(a) - 1 - s] == b[len(b) - 1 - s]:
+        s += 1
+    a2, b2 = a[p:len(a) - s], b[p:len(b) - s]
+    if not a2 and not b2:
+        return []
+    if len(a2) * len(b2) > MAX_MATRIX:
+        return [("replace", p, p + len(a2), p, p + len(b2))]
+    ops = difflib.SequenceMatcher(None, a2, b2, autojunk=False).get_opcodes()
+    return [(t, i1 + p, i2 + p, j1 + p, j2 + p) for t, i1, i2, j1, j2 in ops]
+
+
 def diff_recs(old, new, path, ts, cwd, agent="git"):
     a, b = old.splitlines(True), new.splitlines(True)
     recs = []
-    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+    for tag, i1, i2, j1, j2 in _opcodes(a, b):
         if tag == "equal":
             continue
         lo, hi = max(0, i1 - CONTEXT), min(len(a), i2 + CONTEXT)
@@ -94,7 +125,7 @@ class GitWatcher(object):
                 self.snap.pop(rel, None)
                 continue
             path = os.path.join(self.root, rel)
-            cur = read_text(path)
+            cur = read_text(path, self.root)
             if cur is None:
                 self.snap.pop(rel, None)
                 continue
@@ -105,6 +136,8 @@ class GitWatcher(object):
                 continue
             else:
                 prev = "" if dirty.get(rel) else head_text(self.root, rel)
+                if prev is None:  # HEAD version too big to diff
+                    continue
                 if dirty.get(rel):  # untracked new file -> a Write
                     recs.append({"ts": now, "agent": self.agent, "tool": "Write", "file": path, "content": cur,
                                  "cwd": self.root, "source": "git"})

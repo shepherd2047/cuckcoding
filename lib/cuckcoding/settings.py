@@ -1,13 +1,17 @@
-"""Merge / remove the cuckcoding hook in Claude Code's settings.json (idempotent)."""
+"""Merge / remove the cuckcoding hook in Claude Code's settings.json (idempotent, style-preserving, race-safe)."""
 import os
 import re
 import json
+import stat
+import time
 import shutil
+import tempfile
 
 from . import common
 
 MATCHER = "Edit|Write|MultiEdit|NotebookEdit"
 BACKUP_SUFFIX = ".bak-cuckcoding"
+RETRIES = 6
 
 
 def settings_file():
@@ -24,110 +28,310 @@ def python_cmd():
     return "python3"
 
 
+def hook_path():
+    return os.path.join(common.app_dir(), "lib", "hook.py")
+
+
 def hook_command():
-    p = os.path.join(common.app_dir(), "lib", "hook.py")
+    """Fail-safe: whatever goes wrong (app dir gone, python missing) the command exits 0 and prints nothing.
+    Claude Code on Windows runs hook commands through Git Bash, where `2>/dev/null || true` works too."""
+    p = hook_path()
     if common.IS_WIN:
         p = p.replace("\\", "/")
-    return '%s "%s"' % (python_cmd(), p)
+    return '%s "%s" 2>/dev/null || true' % (python_cmd(), p)
+
+
+_HOOK_RE = re.compile(r'"([^"]*[/\\]hook\.py)"')
+_STALE_RE = re.compile(r'[/\\]\.cuckcoding[/\\]app[/\\]lib[/\\]hook\.py$')
+
+
+def _cmd_path(cmd):
+    m = _HOOK_RE.search(cmd) if isinstance(cmd, str) else None
+    return m.group(1) if m else None
+
+
+def _norm(p):
+    p = p.replace("\\", "/")
+    return p.lower() if common.IS_WIN else p
 
 
 def is_ours(cmd):
-    return isinstance(cmd, str) and "cuckcoding" in cmd.lower() and re.search(r'hook\.(py|sh)"?\s*$', cmd) is not None
+    """Exactly: the command runs THIS installation's hook.py (any wrapper around it)."""
+    p = _cmd_path(cmd)
+    return p is not None and _norm(p) == _norm(hook_path())
+
+
+def is_stale(cmd):
+    """A cuckcoding entry we wrote earlier whose path no longer matches (moved/reinstalled app dir)."""
+    if is_ours(cmd):
+        return False
+    p = _cmd_path(cmd)
+    if p is None:
+        return False
+    if _STALE_RE.search(p):
+        return True
+    m = (_manifest().get("settings") or {}).get("command")
+    return bool(m) and cmd == m
+
+
+# ---- reading / writing with style preservation ---------------------------
+class _Style(object):
+    def __init__(self, text=None):
+        self.bom = False
+        self.nl = "\n"
+        self.trailing = True
+        self.indent = 2
+        self.key_sep = ": "
+        self.item_sep = ", "
+        self.ascii = False
+        if not text or not text.strip():
+            return
+        self.bom = text.startswith("﻿")
+        t = text.lstrip("﻿")
+        self.nl = "\r\n" if "\r\n" in t else "\n"
+        self.trailing = t.endswith("\n")
+        body = t.strip()
+        self.ascii = ("\\u" in t) and all(ord(c) < 128 for c in t)
+        m = re.match(r'^\{\s*"[^"\\]*"( ?):( ?)', body)
+        if m:
+            self.key_sep = m.group(1) + ":" + m.group(2)
+        if "\n" in body:
+            self.item_sep = ","
+            m = re.search(r'\n([ \t]+)\S', body)
+            self.indent = m.group(1) if m else ""
+        else:
+            self.indent = None
+            m = re.search(r'"( ?),( ?)"', body)
+            self.item_sep = (m.group(1) + "," + m.group(2)) if m else ","
+
+    def dump(self, data):
+        s = json.dumps(data, indent=self.indent, separators=(self.item_sep, self.key_sep),
+                       ensure_ascii=self.ascii)
+        if self.nl != "\n":
+            s = s.replace("\n", self.nl)
+        if self.trailing:
+            s += self.nl
+        return (("﻿" if self.bom else "") + s).encode("utf-8")
+
+
+def _real(path):
+    return os.path.realpath(path)
+
+
+def _sig(st):
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def _parse(text, path):
+    if not text.strip():
+        return {}
+    data = json.loads(text.lstrip("﻿"))
+    if not isinstance(data, dict):
+        raise ValueError("%s: top level is not a JSON object; not touching it" % path)
+    return data
 
 
 def _load(path):
-    if not os.path.exists(path):
+    """Parsed settings dict, or None when the file does not exist. Raises ValueError if unusable."""
+    real = _real(path)
+    if not os.path.exists(real):
         return None
-    with open(path, encoding="utf-8") as f:
-        txt = f.read()
-    return json.loads(txt) if txt.strip() else {}
+    with open(real, "rb") as f:
+        text = f.read().decode("utf-8")
+    return _parse(text, path)
 
 
-def _save(path, data):
-    tmp = path + ".tmp-cuckcoding"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-        f.write("\n")
-    os.replace(tmp, path)
+def _write_atomic(real, payload, mode):
+    d = os.path.dirname(real) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".settings-cuckcoding-", suffix=".tmp", dir=d)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+        if mode is not None and not common.IS_WIN:
+            os.chmod(tmp, mode)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    return tmp
+
+
+def _rm(p):
+    try:
+        os.remove(p)
+    except OSError:
+        pass
+
+
+def _modify(path, fn):
+    """Read-modify-write settings.json. fn(data, existed) mutates data and returns (status, action) where
+    action is 'none' | 'write' | 'delete'. If the file changed between our read and the replace (Claude Code
+    writing concurrently), re-read and re-apply, a few times."""
+    real = _real(path)
+    last = None
+    for attempt in range(RETRIES):
+        existed = os.path.exists(real)
+        st = os.stat(real) if existed else None
+        text = ""
+        if existed:
+            with open(real, "rb") as f:
+                text = f.read().decode("utf-8")
+        data = _parse(text, path)
+        style = _Style(text)
+        status, action = fn(data, existed)
+        if action == "none":
+            return status
+        tmp = None
+        if action == "write":
+            bak = path + BACKUP_SUFFIX
+            if existed and not os.path.exists(bak):
+                try:
+                    shutil.copy2(real, bak)
+                except OSError:
+                    pass
+            tmp = _write_atomic(real, style.dump(data), stat.S_IMODE(st.st_mode) if st else 0o600)
+        now = os.stat(real) if os.path.exists(real) else None
+        if (st is None) != (now is None) or (st is not None and _sig(st) != _sig(now)):
+            if tmp:
+                _rm(tmp)
+            time.sleep(0.05 * (attempt + 1))
+            last = "the file kept changing while we updated it"
+            continue
+        try:
+            if action == "delete":
+                os.remove(real)
+            else:
+                os.replace(tmp, real)
+            return status
+        except OSError as e:
+            if tmp:
+                _rm(tmp)
+            last = str(e)
+            time.sleep(0.05 * (attempt + 1))
+    raise ValueError("could not update %s (%s); nothing was changed" % (path, last))
+
+
+# ---- tolerant traversal -----------------------------------------------------
+def _post_list(data):
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        return []
+    post = hooks.get("PostToolUse")
+    return post if isinstance(post, list) else []
+
+
+def _entries(data):
+    for grp in _post_list(data):
+        if isinstance(grp, dict) and isinstance(grp.get("hooks"), list):
+            for h in grp["hooks"]:
+                if isinstance(h, dict):
+                    yield grp, h
 
 
 def _find(data):
-    for grp in ((data.get("hooks") or {}).get("PostToolUse") or []):
-        for h in (grp.get("hooks") or []):
-            if is_ours(h.get("command")):
-                return True
-    return False
+    return any(is_ours(h.get("command")) for _g, h in _entries(data))
 
 
 def _manifest():
     try:
         with open(common.manifest_path()) as f:
-            return json.load(f)
+            m = json.load(f)
+        return m if isinstance(m, dict) else {}
     except Exception:
         return {}
 
 
 def _save_manifest(m):
-    os.makedirs(common.data_dir(), exist_ok=True)
-    with open(common.manifest_path(), "w") as f:
+    common.ensure_private_dir(common.data_dir())
+    with common.open_private(common.manifest_path(), "w") as f:
         json.dump(m, f, indent=2)
 
 
 def install():
-    """Returns a status string: 'added', 'already', or raises ValueError on unreadable settings."""
+    """Returns 'added', 'updated' (stale command refreshed), 'already', 'no-claude'; raises ValueError if the
+    settings file is unusable (nothing is changed then)."""
     path = settings_file()
     if not os.path.isdir(common.claude_dir()):
         return "no-claude"
-    try:
-        data = _load(path)
-    except ValueError as e:
-        raise ValueError("%s is not valid JSON (%s); not touching it" % (path, e))
-    created_file = data is None
-    data = data or {}
-    if _find(data):
-        return "already"
-    bak = path + BACKUP_SUFFIX
-    if not created_file and not os.path.exists(bak):
-        shutil.copy2(path, bak)
-    created_hooks = "hooks" not in data
-    hooks = data.setdefault("hooks", {})
-    created_post = "PostToolUse" not in hooks
-    hooks.setdefault("PostToolUse", []).append({
-        "matcher": MATCHER,
-        "hooks": [{"type": "command", "command": hook_command(), "timeout": 5}],
-    })
-    _save(path, data)
-    m = _manifest()
-    m["settings"] = {"file": path, "created_file": created_file, "created_hooks": created_hooks,
-                     "created_posttooluse": created_post}
-    _save_manifest(m)
-    return "added"
+    info = {}
+    cmd = hook_command()
+
+    def fn(data, existed):
+        hooks = data.get("hooks")
+        if "hooks" in data and hooks is not None and not isinstance(hooks, dict):
+            raise ValueError("%s: \"hooks\" is not an object; not touching it" % path)
+        if isinstance(hooks, dict):
+            post = hooks.get("PostToolUse")
+            if "PostToolUse" in hooks and post is not None and not isinstance(post, list):
+                raise ValueError("%s: \"hooks.PostToolUse\" is not a list; not touching it" % path)
+        mine = [h for _g, h in _entries(data) if is_ours(h.get("command")) or is_stale(h.get("command"))]
+        if mine:
+            changed = False
+            for h in mine:
+                if h.get("command") != cmd:
+                    h["command"] = cmd
+                    changed = True
+            return ("updated", "write") if changed else ("already", "none")
+        info["created_file"] = not existed
+        info["created_hooks"] = not isinstance(hooks, dict)
+        if not isinstance(hooks, dict):
+            hooks = data["hooks"] = {}
+        post = hooks.get("PostToolUse")
+        info["created_posttooluse"] = not isinstance(post, list)
+        if not isinstance(post, list):
+            post = hooks["PostToolUse"] = []
+        post.append({"matcher": MATCHER, "hooks": [{"type": "command", "command": cmd, "timeout": 5}]})
+        return "added", "write"
+
+    status = _modify(path, fn)
+    if status in ("added", "updated"):
+        m = _manifest()
+        old = m.get("settings") if isinstance(m.get("settings"), dict) else {}
+        if status == "added":
+            old = {"file": path, "created_file": info["created_file"], "created_hooks": info["created_hooks"],
+                   "created_posttooluse": info["created_posttooluse"]}
+        old["command"] = cmd
+        m["settings"] = old
+        _save_manifest(m)
+    return status
 
 
 def uninstall():
     """Remove exactly our hook entries; prune containers we created. Returns status string."""
     path = settings_file()
-    try:
-        data = _load(path)
-    except ValueError:
-        return "unreadable"
-    if data is None or not _find(data):
-        return "absent"
     info = _manifest().get("settings") or {}
-    post = data["hooks"]["PostToolUse"]
-    for grp in list(post):
-        grp["hooks"] = [h for h in (grp.get("hooks") or []) if not is_ours(h.get("command"))]
-        if not grp["hooks"] and set(grp) <= {"matcher", "hooks"}:
-            post.remove(grp)
-    if not post and info.get("created_posttooluse", True):
-        del data["hooks"]["PostToolUse"]
-    if not data["hooks"] and info.get("created_hooks", True):
-        del data["hooks"]
-    if info.get("created_file") and not data:
-        os.remove(path)
-    else:
-        _save(path, data)
+    if not isinstance(info, dict):
+        info = {}
+    mcmd = info.get("command")
+
+    def mine(c):
+        return is_ours(c) or (bool(mcmd) and c == mcmd)
+
+    def fn(data, existed):
+        if not existed or not any(mine(h.get("command")) for _g, h in _entries(data)):
+            return "absent", "none"
+        post = data["hooks"]["PostToolUse"]
+        for grp in list(post):
+            if not (isinstance(grp, dict) and isinstance(grp.get("hooks"), list)):
+                continue
+            grp["hooks"] = [h for h in grp["hooks"] if not (isinstance(h, dict) and mine(h.get("command")))]
+            if not grp["hooks"] and set(grp) <= {"matcher", "hooks"}:
+                post.remove(grp)
+        if not post and info.get("created_posttooluse", True):
+            del data["hooks"]["PostToolUse"]
+        if not data["hooks"] and info.get("created_hooks", True):
+            del data["hooks"]
+        if info.get("created_file") and not data:
+            return "removed", "delete"
+        return "removed", "write"
+
+    try:
+        status = _modify(path, fn)
+    except (ValueError, OSError):
+        return "unreadable"
     bak = path + BACKUP_SUFFIX
-    if os.path.exists(bak):
-        os.remove(bak)
-    return "removed"
+    if status == "removed" and os.path.exists(bak):
+        _rm(bak)
+    return status

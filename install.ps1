@@ -81,9 +81,17 @@ Say "installed files to $App"
 
 New-Item -ItemType Directory -Force -Path $Bin | Out-Null
 $pre = ($py.Pre -join ' ')
-$exe = '"' + $py.Exe + '"'
+# Keep the .cmd pure ASCII: the app path comes from %~dp0 at run time and the profile folder from
+# %USERPROFILE%, so non-ASCII user names (C:\Users\Zoe-umlaut) still work.
+$exePath = $py.Exe
+if ($UserHome -and $exePath.StartsWith($UserHome, [StringComparison]::OrdinalIgnoreCase)) {
+  $exePath = '%USERPROFILE%' + $exePath.Substring($UserHome.Length)
+}
+$exe = '"' + $exePath + '"'
 $shim = "@echo off`r`n$exe $pre -I `"%~dp0..\app\lib\cc.py`" %*`r`n"
-[IO.File]::WriteAllText((Join-Path $Bin 'cuckcoding.cmd'), $shim, (New-Object Text.ASCIIEncoding))
+# anything non-ASCII left (e.g. Python in a non-ASCII folder outside the profile): use the console's OEM code page
+$enc = if ($shim -match '[^\x00-\x7F]') { [Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage) } else { New-Object Text.ASCIIEncoding }
+[IO.File]::WriteAllText((Join-Path $Bin 'cuckcoding.cmd'), $shim, $enc)
 Say "created shim $Bin\cuckcoding.cmd"
 
 # ---- register adapters (hook, codex, user PATH), then doctor --------------

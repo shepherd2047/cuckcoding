@@ -27,7 +27,7 @@ h = sys.argv[1]
 d = json.load(open(h + "/.claude/settings.json"))
 assert d["theme"] == "dark"
 cmds = [x["command"] for g in d["hooks"]["PostToolUse"] for x in g["hooks"]]
-assert "echo mine" in cmds and any(c.endswith("cuckcoding/app/lib/hook.py\"") for c in cmds), cmds
+assert "echo mine" in cmds and any(c.endswith("cuckcoding/app/lib/hook.py\" 2>/dev/null || true") for c in cmds), cmds
 assert len([c for c in cmds if "cuckcoding" in c]) == 1
 assert "codex" in open(h + "/.cuckcoding/adapters").read()
 EOF

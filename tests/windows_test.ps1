@@ -22,7 +22,7 @@ d = json.load(open(t + "/.claude/settings.json", encoding="utf-8"))
 if sys.argv[2] == "merged":
     cmds = [h["command"] for g in d["hooks"]["PostToolUse"] for h in g["hooks"]]
     ours = [c for c in cmds if "cuckcoding" in c.lower()]
-    assert "echo mine" in cmds and len(ours) == 1 and ours[0].endswith('hook.py"'), cmds
+    assert "echo mine" in cmds and len(ours) == 1 and 'hook.py"' in ours[0], cmds
     assert d["theme"] == "dark"
     print("merged ok:", ours[0])
 else:

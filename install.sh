@@ -7,12 +7,20 @@
 #        CUCKCODING_NVIM (neovim binary name)
 set -eu
 
+say() { printf 'cuckcoding: %s\n' "$*"; }
+
+# Everything runs inside main(), which is called on the very last line: a truncated download
+# cannot execute a partial script (it fails to parse, or never reaches the call).
+main() {
 YES=0; NODEPS=0
 for a in "$@"; do
   case "$a" in
     -y|--yes) YES=1 ;;
     --no-deps) NODEPS=1 ;;
-    -h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)
+      if [ -f "$0" ]; then sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+      else echo "usage: install.sh [--yes] [--no-deps]"; fi
+      exit 0 ;;
     *) echo "install.sh: unknown flag $a" >&2; exit 2 ;;
   esac
 done
@@ -22,7 +30,6 @@ APP="${CUCKCODING_APP:-$DATA/app}"
 BINDIR="${CUCKCODING_BIN_DIR:-$HOME/.local/bin}"
 NVIM="${CUCKCODING_NVIM:-nvim}"
 TARBALL="${CUCKCODING_TARBALL_URL:-https://github.com/shepherd2047/cuckcoding/archive/refs/heads/main.tar.gz}"
-say() { printf 'cuckcoding: %s\n' "$*"; }
 
 # ---- python3 -----------------------------------------------------------
 if ! command -v python3 >/dev/null 2>&1; then
@@ -44,12 +51,19 @@ if nvim_ok; then
 elif [ "$NODEPS" = 1 ]; then
   say "neovim >= 0.9 missing; skipping install (--no-deps). cuckcoding will use its built-in plain viewer instead (works fine)."
 else
-  SUDO=""; [ "$(id -u)" = 0 ] || SUDO="sudo "
-  if command -v brew >/dev/null 2>&1; then CMD="brew install neovim"
-  elif command -v apt-get >/dev/null 2>&1; then CMD="${SUDO}apt-get install -y neovim"
-  elif command -v dnf >/dev/null 2>&1; then CMD="${SUDO}dnf install -y neovim"
-  elif command -v pacman >/dev/null 2>&1; then CMD="${SUDO}pacman -S --noconfirm neovim"
-  else CMD=""; fi
+  NEEDSUDO=0
+  if command -v brew >/dev/null 2>&1; then PKG="brew install neovim"
+  elif command -v apt-get >/dev/null 2>&1; then PKG="apt-get install -y neovim"; NEEDSUDO=1
+  elif command -v dnf >/dev/null 2>&1; then PKG="dnf install -y neovim"; NEEDSUDO=1
+  elif command -v pacman >/dev/null 2>&1; then PKG="pacman -S --noconfirm neovim"; NEEDSUDO=1
+  else PKG=""; fi
+  [ "$(id -u)" = 0 ] && NEEDSUDO=0
+  CMD="$PKG"; RUNCMD="$PKG"
+  if [ "$NEEDSUDO" = 1 ]; then
+    CMD="sudo $PKG"
+    # unattended: never let sudo prompt for a password (it would hang)
+    if [ "$YES" = 1 ]; then RUNCMD="sudo -n $PKG"; else RUNCMD="sudo $PKG"; fi
+  fi
   if [ -z "$CMD" ]; then
     say "neovim >= 0.9 missing and no known package manager found. That is fine: cuckcoding will use its built-in plain viewer (Neovim is optional)."
   else
@@ -62,9 +76,13 @@ else
       case "$ans" in y|Y|yes) GO=1 ;; esac
     fi
     if [ "$GO" = 1 ]; then
-      say "running: $CMD"
-      sh -c "$CMD" || say "neovim install failed; continuing with the built-in plain viewer"
-      nvim_ok || say "neovim still not >= 0.9 (distro packages can be old); using the built-in plain viewer"
+      say "running: $RUNCMD"
+      if [ "$YES" = 1 ]; then
+        sh -c "$RUNCMD" </dev/null || say "could not install neovim unattended (sudo may need a password). Run it yourself if you want it: $CMD  -- continuing with the built-in plain viewer"
+      else
+        sh -c "$RUNCMD" || say "neovim install failed; continuing with the built-in plain viewer"
+      fi
+      nvim_ok || say "neovim still not >= 0.9 (distro packages can be old, or it was not installed); using the built-in plain viewer"
     else
       say "skipped. Run it yourself: $CMD"
     fi
@@ -74,7 +92,8 @@ fi
 # ---- locate sources -----------------------------------------------------
 SRC="${CUCKCODING_SRC:-}"
 TMP=""
-if [ -z "$SRC" ]; then
+if [ -z "$SRC" ] && [ -f "$0" ] && [ "$(basename "$0")" = "install.sh" ]; then
+  # only a real install.sh on disk counts; under `curl | sh`, $0 is the shell, never use cwd
   D=$(cd "$(dirname "$0")" 2>/dev/null && pwd || true)
   if [ -n "$D" ] && [ -f "$D/lib/cc.py" ]; then SRC="$D"; fi
 fi
@@ -92,17 +111,39 @@ fi
 
 # ---- copy files ------------------------------------------------------------
 mkdir -p "$DATA"
-rm -rf "$APP"
+chmod 700 "$DATA" 2>/dev/null || true
+if [ -e "$APP" ]; then
+  # only replace a directory that is ours: it has our marker, or is the default app dir name
+  if [ -f "$APP/.cuckcoding-marker" ] || { [ "$(basename "$APP")" = "app" ] && [ "$APP" != "$HOME" ] && [ "$APP" != "/" ]; }; then
+    rm -rf "$APP"
+  else
+    say "refusing to replace $APP: it is not a cuckcoding app dir (no .cuckcoding-marker). Remove it yourself or set CUCKCODING_APP."
+    exit 1
+  fi
+fi
 mkdir -p "$APP"
 cp -R "$SRC/bin" "$SRC/lib" "$APP/"
+printf 'cuckcoding owns this directory\n' > "$APP/.cuckcoding-marker"
 find "$APP" -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null || true
 chmod +x "$APP/bin/cuckcoding"
 say "installed files to $APP"
 
 # ---- put on PATH -----------------------------------------------------------
 mkdir -p "$BINDIR"
-ln -sf "$APP/bin/cuckcoding" "$BINDIR/cuckcoding"
-say "linked $BINDIR/cuckcoding"
+LINK="$BINDIR/cuckcoding"
+OURS=1
+if [ -e "$LINK" ] || [ -L "$LINK" ]; then
+  OURS=0
+  if [ -L "$LINK" ]; then
+    case "$(readlink "$LINK")" in */app/bin/cuckcoding|"$APP/bin/cuckcoding") OURS=1 ;; esac
+  fi
+fi
+if [ "$OURS" = 1 ]; then
+  ln -sf "$APP/bin/cuckcoding" "$LINK"
+  say "linked $LINK"
+else
+  say "WARNING: $LINK already exists and is not cuckcoding's; left it alone. Run cuckcoding via: $APP/bin/cuckcoding   (or remove that file and re-run)"
+fi
 case ":$PATH:" in
   *":$BINDIR:"*) ;;
   *) say "WARNING: $BINDIR is not on your PATH. Add this to your shell profile:  export PATH=\"$BINDIR:\$PATH\"" ;;
@@ -127,3 +168,6 @@ if [ "$YES" != 1 ] && [ -t 0 ] && [ -t 1 ]; then
   read -r ans || ans=n
   case "$ans" in n|N|no|NO) ;; *) python3 -I "$APP/lib/cc.py" open || true ;; esac
 fi
+}
+
+main "$@"

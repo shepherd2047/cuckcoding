@@ -81,7 +81,8 @@ def stop_watcher():
 def cmd_setup():
     """Called by install.sh after files are copied: register enabled adapters."""
     names = []
-    os.makedirs(common.data_dir(), exist_ok=True)
+    common.ensure_private_dir(common.data_dir())
+    common.write_marker(common.data_dir())
     if os.path.isdir(common.claude_dir()):
         try:
             st = settings.install()
@@ -96,7 +97,7 @@ def cmd_setup():
         print("codex: adapter enabled (%s/sessions)" % common.codex_dir())
     else:
         print("codex: ~/.codex not found, skipping")
-    with open(common.adapters_path(), "w") as f:
+    with common.open_private(common.adapters_path(), "w") as f:
         f.write("".join(n + "\n" for n in names))
     if common.IS_WIN:
         print("PATH: user PATH %s (%s)" % (user_path(add=bin_dir()), bin_dir()))
@@ -206,7 +207,17 @@ def cmd_uninstall():
     except Exception:
         pass
     d = common.data_dir()
-    if os.path.isdir(d):
+    app = common.app_dir()
+    if os.path.isdir(app) and not common._under(os.path.abspath(app), os.path.abspath(d)) \
+            and os.path.abspath(app) != os.path.abspath(d):
+        if common.safe_to_remove(app):
+            shutil.rmtree(app, ignore_errors=True)
+            print("  removed " + app)
+        else:
+            print("  not removing %s (no cuckcoding marker there)" % app)
+    if os.path.isdir(d) and not common.safe_to_remove(d):
+        print("  not removing %s: it has no cuckcoding marker and is not named .cuckcoding. Delete it yourself if intended." % d)
+    elif os.path.isdir(d):
         shutil.rmtree(d, ignore_errors=True)
         if os.path.isdir(d) and common.IS_WIN:  # shim still open by the calling cmd.exe: finish after we exit
             subprocess.Popen('cmd /c ping -n 3 127.0.0.1 >nul & rmdir /s /q "%s"' % d, shell=True,
