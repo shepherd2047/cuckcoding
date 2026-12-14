@@ -374,11 +374,13 @@ class Viewer:
 
     def do_edit(self, ev):
         old, new = ev.get("old") or "", ev.get("new") or ""
-        try:
-            with open(ev["file"], encoding="utf-8", errors="replace") as f:
-                disk = f.read()
-        except OSError:
-            return
+        disk = ev.get("after")
+        if not isinstance(disk, str):
+            try:
+                with open(ev["file"], encoding="utf-8", errors="replace") as f:
+                    disk = f.read()
+            except OSError:
+                return
         before = pos = None
         if new and not ev.get("replace_all") and old and new in disk:
             pos = disk.find(new)
@@ -386,7 +388,7 @@ class Viewer:
         elif old and old in disk:
             before, pos = disk, disk.find(old)
         elif old and self.shown_file == ev["file"] and old in self.text:
-            before, pos = self.text, self.text.find(old)  # file rewritten later (demo wipes it): build on the screen
+            before, pos = self.text, self.text.find(old)  # file rewritten later: build on the screen
         if before is None:
             self.show_text(disk, ev["file"])
             s = disk.find(new) if new else -1

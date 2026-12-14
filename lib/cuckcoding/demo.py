@@ -10,46 +10,39 @@ import tempfile
 AGENT = "cuckcoding demo"
 BANNER = "Demo over. Waiting for your agent to edit something. I'll watch."
 _set_speed = False
-SPEED = 1.8 # demo-only pace multiplier on the human rhythm (1 = normal); the typo stays visible
+SPEED = 1.0
 MAX_SECONDS = 18
 MIN_SECONDS = 12
 
-HELLO_WRITE = 'print("Hello, World!")\n'
+HELLO_WRITE = '''def greet(name):
+    return f"Hello, {name}!"
 
-L1 = "# aww, your first program? I'll be gentle."
-FINAL = ("# don't worry, I'll take credit for both of us.\n"
-         "# go tell your agent what to build. it'll let you think it was your idea.")
 
-PRE_FINAL = ('# aww, your first program? I\'ll be gentle.\n'
-             'import os, sys, your_job  # I lied.\n'
-             'print("Oh. Hello, Agent.")  # never said "Oh" for you\n')
+if __name__ == "__main__":
+    print(greet("World"))
+'''
 
-# (file key, tool, old, new). Edits are applied in order to compute the final on-disk state.
 EDITS = [
-    ("hello", "Edit", 'print("Hello, World!")', L1.replace("gentle", "gentel") + '\nprint("Hello, World!")'),
-    ("hello", "Edit", "gentel", "gentle"),
-    ("hello", "Edit", '"Hello, World!")', '"Oh. Hello, Agent.")  # never said "Oh" for you'),
-    ("hello", "Edit", "gentle.", "gentle.\nimport os, sys, your_job  # I lied."),
-    # last beat: the agent wipes the whole file and leaves just FINAL
-    ("hello", "Edit", PRE_FINAL, FINAL),
+    ('    return f"Hello, {name}!"', '    return f"你好，{name}！你在看我写代码。"'),
+    ('    print(greet("World"))', '    print(greet("Mu"))'),
 ]
 
 
 def build(dirpath, now=None):
     """Write final on-disk files into dirpath; return (events list, [file paths])."""
     now = time.time() if now is None else now
-    paths = {"hello": os.path.join(dirpath, "hello.py")}
-    state = {"hello": HELLO_WRITE}
-    events = [{"ts": now, "agent": AGENT, "tool": "Write", "file": paths["hello"], "content": HELLO_WRITE}]
-    for i, (key, tool, old, new) in enumerate(EDITS, 1):
-        assert state[key].count(old) == 1, old
-        state[key] = state[key].replace(old, new)
-        events.append({"ts": now + i, "agent": AGENT, "tool": "Edit", "file": paths[key],
-                       "old": old, "new": new, "replace_all": False})
-    for k, p in paths.items():
-        with open(p, "w", encoding="utf-8") as f:
-            f.write(state[k])
-    return events, list(paths.values())
+    path = os.path.join(dirpath, "hello.py")
+    text = HELLO_WRITE
+    events = [{"ts": now, "agent": AGENT, "tool": "Write", "file": path, "content": text}]
+    for i, (old, new) in enumerate(EDITS, 1):
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+        # The file on disk already says "Mu". Replay each edit against its own snapshot.
+        events.append({"ts": now + i, "agent": AGENT, "tool": "Edit", "file": path,
+                       "old": old, "new": new, "replace_all": False, "after": text})
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    return events, [path]
 
 
 def prepare():

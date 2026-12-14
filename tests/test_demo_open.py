@@ -15,15 +15,19 @@ class DemoTests(Sandbox):
         d = os.path.join(self.tmp, "dd")
         os.makedirs(d)
         events, files = demo.build(d)
-        self.assertEqual(len(events), 6)  # one Write + 5 edits
+        self.assertEqual([e["tool"] for e in events], ["Write", "Edit", "Edit"])
         self.assertTrue(all(e["agent"] == "cuckcoding demo" for e in events))
-        self.assertEqual(events[0]["content"], 'print("Hello, World!")\n')
-        final = open(files[0], encoding="utf-8").read()
-        self.assertEqual(final, demo.FINAL)  # the agent wipes the file; only the two lines remain
-        self.assertEqual(len(final.splitlines()), 2)
-        self.assertNotIn("gentel", final)
-        self.assertEqual(events[-1]["new"], final)
-        self.assertTrue(final.rstrip().endswith("it'll let you think it was your idea."))
+        text = events[0]["content"]
+        self.assertIn('return f"Hello, {name}!"', text)
+        for edit in events[1:]:
+            self.assertEqual(text.count(edit["old"]), 1)
+            text = text.replace(edit["old"], edit["new"])
+            self.assertEqual(edit["after"], text)
+        self.assertIn('return f"你好，{name}！你在看我写代码。"', events[1]["after"])
+        self.assertIn('print(greet("World"))', events[1]["after"])
+        self.assertIn('print(greet("Mu"))', text)
+        with open(files[0], encoding="utf-8") as f:
+            self.assertEqual(f.read(), text)
 
     def test_scripted_duration_12_to_18_seconds(self):
         import io
@@ -125,7 +129,6 @@ class DemoTests(Sandbox):
                        env=env, timeout=120, capture_output=True)
         self.assertTrue(os.path.exists(dump))
         self.assertNotIn("ERROR", open(dbg).read())
-        # last processed event is the hello.py closing comment
         with open(dump, encoding="utf-8", newline="") as f:  # newline="": a "\r" (^M) in the buffer must show up
             out = f.read()
         self.assertNotIn("\r", out)

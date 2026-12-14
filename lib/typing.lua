@@ -494,7 +494,7 @@ end
 
 local function do_edit(ev)
   local old, new = lf(ev.old or ""), lf(ev.new or "")
-  local disk = read_file(ev.file)
+  local disk = type(ev.after) == "string" and lf(ev.after) or read_file(ev.file)
   if not disk then dbg("skip Edit (no file) " .. tostring(ev.file)); return end
   local before, pos, mode
   if new ~= "" and not ev.replace_all and find_plain(disk, new) and old ~= "" then
@@ -504,7 +504,7 @@ local function do_edit(ev)
     before, pos = disk, (find_plain(disk, old))
     mode = "ondisk-old"
   elseif old ~= "" and shown_file == ev.file and find_plain(buf_text(), old) then
-    -- the file was rewritten later (demo ends by wiping it): build on what is on screen
+    -- The file was rewritten later: build on what is on screen.
     before = buf_text()
     pos = (find_plain(before, old))
     mode = "onscreen-old"

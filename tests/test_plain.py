@@ -41,6 +41,9 @@ class PlainViewerTests(Sandbox):
         evs, files = demo.build(self.tmp)
         v, frames = self.run_events(evs, size=(60, 20))
         self.assertEqual(v.text, open(files[0], encoding="utf-8").read())
+        # Reconstructing from the final file would reveal Mu before the greeting changes.
+        replay = plain.strip_ansi("".join(frames))
+        self.assertLess(replay.index("你在看我写代码。"), replay.index('greet("Mu")'))
         seen_header = False
         for fr in frames:
             for line in fr.split("\r\n"):
