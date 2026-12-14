@@ -19,10 +19,10 @@ class DemoTests(Sandbox):
         self.assertTrue(all(e["agent"] == "cuckcoding demo" for e in events))
         self.assertEqual(events[0]["content"], 'print("Hello, World!")\n')
         final = open(files[0], encoding="utf-8").read()
-        self.assertIn("I'll be gentle.", final)
-        self.assertNotIn("gentel", final)  # the typo is fixed on screen
-        self.assertLessEqual(len(final.splitlines()), 10)
-        self.assertIn(events[-1]["new"], final)
+        self.assertEqual(final, demo.FINAL)  # the agent wipes the file; only the two lines remain
+        self.assertEqual(len(final.splitlines()), 2)
+        self.assertNotIn("gentel", final)
+        self.assertEqual(events[-1]["new"], final)
         self.assertTrue(final.rstrip().endswith("it'll let you think it was your idea."))
 
     def test_scripted_duration_12_to_18_seconds(self):

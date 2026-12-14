@@ -191,6 +191,7 @@ class Viewer:
         self.cur = ("", "", "")
         self.queue = []
         self.idle = True
+        self.shown_file = None
         self.last_frame = []
         self.processed = 0
 
@@ -303,8 +304,9 @@ class Viewer:
         self.out(ESC + "[H" + "".join(l + ESC + "[K\r\n" for l in fr[:-1]) + fr[-1] + ESC + "[K" + ESC + "[J")
 
     # -- state helpers
-    def show_text(self, text):
+    def show_text(self, text, path=None):
         self.idle = False
+        self.shown_file = path
         self.text = text
         self.mark = None
         self.pos = 0
@@ -363,7 +365,7 @@ class Viewer:
 
     # -- events
     def do_write(self, ev):
-        self.show_text("")
+        self.show_text("", ev.get("file"))
         self.draw()
         self.sleep(300)
         self.type_text(ev.get("content") or "")
@@ -383,8 +385,10 @@ class Viewer:
             before = disk[:pos] + old + disk[pos + len(new):]
         elif old and old in disk:
             before, pos = disk, disk.find(old)
+        elif old and self.shown_file == ev["file"] and old in self.text:
+            before, pos = self.text, self.text.find(old)  # file rewritten later (demo wipes it): build on the screen
         if before is None:
-            self.show_text(disk)
+            self.show_text(disk, ev["file"])
             s = disk.find(new) if new else -1
             if s >= 0:
                 self.pos = s
@@ -394,7 +398,7 @@ class Viewer:
             self.mark = None
             self.draw()
             return
-        self.show_text(before)
+        self.show_text(before, ev["file"])
         self.pos = pos
         self.show_cursor = True
         self.draw()
@@ -435,6 +439,7 @@ class Viewer:
 
     def show_idle(self):
         self.idle = True
+        self.shown_file = None
         self.cur = ("", "", "")
         self.draw()
 

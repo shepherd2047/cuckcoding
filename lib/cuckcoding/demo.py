@@ -10,7 +10,7 @@ import tempfile
 AGENT = "cuckcoding demo"
 BANNER = "Demo over. Waiting for your agent to edit something. I'll watch."
 _set_speed = False
-SPEED = 1.6 # demo-only pace multiplier on the human rhythm (1 = normal); the typo stays visible
+SPEED = 1.8 # demo-only pace multiplier on the human rhythm (1 = normal); the typo stays visible
 MAX_SECONDS = 18
 MIN_SECONDS = 12
 
@@ -20,13 +20,18 @@ L1 = "# aww, your first program? I'll be gentle."
 FINAL = ("# don't worry, I'll take credit for both of us.\n"
          "# go tell your agent what to build. it'll let you think it was your idea.")
 
+PRE_FINAL = ('# aww, your first program? I\'ll be gentle.\n'
+             'import os, sys, your_job  # I lied.\n'
+             'print("Oh. Hello, Agent.")  # never said "Oh" for you\n')
+
 # (file key, tool, old, new). Edits are applied in order to compute the final on-disk state.
 EDITS = [
     ("hello", "Edit", 'print("Hello, World!")', L1.replace("gentle", "gentel") + '\nprint("Hello, World!")'),
     ("hello", "Edit", "gentel", "gentle"),
     ("hello", "Edit", '"Hello, World!")', '"Oh. Hello, Agent.")  # never said "Oh" for you'),
     ("hello", "Edit", "gentle.", "gentle.\nimport os, sys, your_job  # I lied."),
-    ("hello", "Edit", 'for you', 'for you\n' + FINAL),
+    # last beat: the agent wipes the whole file and leaves just FINAL
+    ("hello", "Edit", PRE_FINAL, FINAL),
 ]
 
 
