@@ -16,8 +16,6 @@
 
 ![cuckcoding demo](assets/demo.gif)
 
-![Chatting with your agent on the left; the side panel on the right shows it typing the code live](assets/demo-side-panel.gif)
-
 ## Install
 
 Tell your coding agent: *Install cuckcoding from https://github.com/shepherd2047/cuckcoding — follow AGENTS.md.*
