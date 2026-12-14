@@ -1,0 +1,194 @@
+"""Shared helpers: paths, event schema, diff rendering, output.
+
+Event record (one JSON object per line in events.jsonl):
+  {"ts": float, "agent": str, "tool": "Write"|"Edit", "file": abs path,
+   "content": str}                        # Write
+   "old": str, "new": str, "replace_all": bool   # Edit
+Extra keys (source, cwd) are allowed and ignored by the viewer.
+"""
+import os
+import re
+import json
+import time
+import difflib
+
+G, R, C, B, Z = "\033[32m", "\033[31m", "\033[36m", "\033[1m", "\033[0m"
+MAX_LOG = 5 * 1024 * 1024
+
+
+# ---- paths (all overridable by env vars) ---------------------------------
+def home():
+    return os.path.expanduser("~")
+
+
+def data_dir():
+    return os.environ.get("CUCKCODING_HOME") or os.path.join(home(), ".cuckcoding")
+
+
+def app_dir():
+    return os.environ.get("CUCKCODING_APP") or os.path.join(data_dir(), "app")
+
+
+def events_path():
+    return os.environ.get("CUCKCODING_EVENTS") or os.path.join(data_dir(), "events.jsonl")
+
+
+def log_path():
+    return os.environ.get("CUCKCODING_LOG") or os.path.join(data_dir(), "edits.log")
+
+
+def pid_path():
+    return os.environ.get("CUCKCODING_PID") or os.path.join(data_dir(), "pid")
+
+
+def seen_path():
+    return os.path.join(data_dir(), "seen.ids")
+
+
+def adapters_path():
+    return os.path.join(data_dir(), "adapters")
+
+
+def manifest_path():
+    return os.path.join(data_dir(), "manifest.json")
+
+
+def claude_dir():
+    return os.environ.get("CUCKCODING_CLAUDE_DIR") or os.path.join(home(), ".claude")
+
+
+def codex_dir():
+    return os.environ.get("CUCKCODING_CODEX_DIR") or os.path.join(home(), ".codex")
+
+
+# ---- text helpers --------------------------------------------------------
+def lines(s):
+    return (s or "").splitlines()
+
+
+def short(p, cwd=""):
+    if cwd and p.startswith(cwd.rstrip("/") + "/"):
+        return p[len(cwd.rstrip("/")) + 1:]
+    h = home()
+    if p == h or p.startswith(h + "/"):
+        return "~" + p[len(h):]
+    return p
+
+
+def colorize(l):
+    if l.startswith("@@"):
+        return C + l + Z
+    if l.startswith("+++") or l.startswith("---"):
+        return B + l + Z
+    if l.startswith("+"):
+        return G + l + Z
+    if l.startswith("-"):
+        return R + l + Z
+    return l
+
+
+def udiff(a, b, name):
+    return [colorize(l) for l in difflib.unified_diff(
+        lines(a), lines(b), "a/" + name, "b/" + name, n=2, lineterm="")]
+
+
+def render_block(rec):
+    """Colored text block for one event record (what the diff view shows)."""
+    tool = rec.get("tool", "?")
+    p = rec.get("file") or ""
+    name = short(p, rec.get("cwd") or "")
+    if tool == "Write":
+        ls = lines(rec.get("content"))
+        body = [G + "+" + l + Z for l in ls[:150]]
+        if len(ls) > 150:
+            body.append("... %d more lines" % (len(ls) - 150))
+    elif tool == "NotebookEdit":
+        body = ["cell %s mode=%s" % (rec.get("cell_id", "?"), rec.get("mode", "replace"))]
+        body += [G + "+" + l + Z for l in lines(rec.get("new_source"))]
+    else:
+        body = udiff(rec.get("old"), rec.get("new"), os.path.basename(p) or name)
+        if rec.get("replace_all"):
+            body.append("(replace_all)")
+    if len(body) > 200:
+        body = body[:200] + ["... %d more lines" % (len(body) - 200)]
+    hdr = "%s  %s  %s  %s" % (time.strftime("%H:%M:%S", time.localtime(rec.get("ts") or time.time())),
+                              rec.get("agent", "?"), name, tool)
+    return B + hdr + Z + "\n" + "\n".join(body) + "\n\n"
+
+
+# ---- output --------------------------------------------------------------
+def append(path, text):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    try:
+        if os.path.getsize(path) > MAX_LOG:
+            os.replace(path, path + ".1")
+    except OSError:
+        pass
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(text)
+
+
+def emit(recs):
+    """Write records to events.jsonl (Write/Edit only) and rendered blocks to edits.log."""
+    if not recs:
+        return
+    ev = [r for r in recs if r.get("tool") in ("Write", "Edit")]
+    try:
+        if ev:
+            append(events_path(), "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in ev))
+    except Exception:
+        pass
+    try:
+        append(log_path(), "".join(render_block(r) for r in recs))
+    except Exception:
+        pass
+
+
+def recs_from_tool(tool, ti, agent, ts, cwd="", source="claude"):
+    """Turn a Claude Code style tool call (Write/Edit/MultiEdit/NotebookEdit) into records."""
+    p = ti.get("file_path") or ti.get("notebook_path") or ""
+    base = {"ts": ts, "agent": agent, "file": p, "cwd": cwd, "source": source}
+    if tool == "Write":
+        return [dict(base, tool="Write", content=ti.get("content") or "")]
+    if tool == "NotebookEdit":
+        return [dict(base, tool="NotebookEdit", cell_id=ti.get("cell_id", "?"),
+                     mode=ti.get("edit_mode", "replace"), new_source=ti.get("new_source") or "")]
+    if tool in ("Edit", "MultiEdit"):
+        eds = ti.get("edits") if isinstance(ti.get("edits"), list) else [ti]
+        return [dict(base, tool="Edit", old=e.get("old_string") or "", new=e.get("new_string") or "",
+                     replace_all=bool(e.get("replace_all"))) for e in eds if isinstance(e, dict)]
+    return []
+
+
+def read_events(path=None):
+    out = []
+    try:
+        with open(path or events_path(), encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                try:
+                    d = json.loads(ln)
+                except Exception:
+                    continue
+                if isinstance(d, dict):
+                    out.append(d)
+    except OSError:
+        pass
+    return out
+
+
+def enabled_adapters():
+    """Adapters listed in <data>/adapters, else auto-detect from CUCKCODING_ADAPTERS or dirs."""
+    env = os.environ.get("CUCKCODING_ADAPTERS")
+    if env:
+        return [x for x in re.split(r"[,\s]+", env) if x]
+    try:
+        with open(adapters_path()) as f:
+            return [x.strip() for x in f if x.strip()]
+    except OSError:
+        pass
+    out = []
+    if os.path.isdir(claude_dir()):
+        out.append("claude")
+    if os.path.isdir(codex_dir()):
+        out.append("codex")
+    return out

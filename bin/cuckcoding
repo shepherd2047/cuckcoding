@@ -1,0 +1,71 @@
+#!/bin/sh
+# cuckcoding: watch your agent type your code.
+#   cuckcoding                typing view (Neovim)      cuckcoding --replay N   start N minutes back
+#   cuckcoding diff           colored diff stream       cuckcoding diff --replay N
+#   cuckcoding clear | doctor | uninstall | watch-git DIR | version
+# Env: CUCKCODING_HOME (data dir, default ~/.cuckcoding), CUCKCODING_NVIM, CUCKCODING_SPEED, ...
+
+# resolve symlinks to find our own lib/
+SELF="$0"
+while [ -L "$SELF" ]; do
+  T=$(readlink "$SELF")
+  case "$T" in /*) SELF="$T" ;; *) SELF="$(dirname "$SELF")/$T" ;; esac
+done
+LIB="$(cd "$(dirname "$SELF")/../lib" && pwd)"
+CC="python3 -I $LIB/cc.py"
+DATA="${CUCKCODING_HOME:-$HOME/.cuckcoding}"
+EVENTS="${CUCKCODING_EVENTS:-$DATA/events.jsonl}"
+LOG="${CUCKCODING_LOG:-$DATA/edits.log}"
+PID="${CUCKCODING_PID:-$DATA/pid}"
+NVIM="${CUCKCODING_NVIM:-nvim}"
+
+STARTED=""
+start_watcher() {
+  mkdir -p "$DATA"; touch "$EVENTS" "$LOG"
+  if [ -f "$PID" ] && kill -0 "$(cat "$PID" 2>/dev/null)" 2>/dev/null; then return; fi
+  nohup python3 -I "$LIB/cc.py" watch >/dev/null 2>&1 &
+  STARTED=$!; echo "$STARTED" > "$PID"
+}
+stop_watcher() {
+  [ -n "$STARTED" ] && kill "$STARTED" 2>/dev/null && rm -f "$PID"
+  STARTED=""
+}
+
+case "${1:-}" in
+  diff)
+    shift
+    start_watcher
+    trap 'stop_watcher; exit 0' INT TERM HUP
+    printf '\033[1m== cuckcoding diff: your agent is editing, you are watching (Ctrl-C quits) ==\033[0m\n'
+    if [ "${1:-}" = "--replay" ]; then
+      $CC print "${2:-30}"
+      tail -n 0 -F "$LOG" & wait $!
+    else
+      tail -n 300 -F "$LOG" & wait $!
+    fi
+    stop_watcher
+    ;;
+  clear|doctor|uninstall|watch-git|watch|setup|version|--version|-V)
+    exec $CC "$@"
+    ;;
+  -h|--help|help)
+    sed -n '2,6p' "$SELF" | sed 's/^# \{0,1\}//'
+    ;;
+  ""|type|--replay)
+    [ "${1:-}" = "type" ] && shift
+    if [ "${1:-}" = "--replay" ]; then CUCKCODING_REPLAY="${2:-30}"; export CUCKCODING_REPLAY; fi
+    if ! command -v "$NVIM" >/dev/null 2>&1; then
+      echo "cuckcoding: Neovim (>= 0.9) not found. Install it, or use: cuckcoding diff" >&2
+      exit 1
+    fi
+    start_watcher
+    trap 'stop_watcher; exit 0' INT TERM HUP
+    "$NVIM" -n -u "$LIB/typing.lua"
+    stop_watcher
+    ;;
+  *)
+    echo "cuckcoding: unknown command '$1' (try: cuckcoding --help)" >&2
+    exit 2
+    ;;
+esac
+exit 0

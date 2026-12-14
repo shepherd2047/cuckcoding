@@ -1,0 +1,537 @@
+-- cuckcoding: replay your agent's edits (events.jsonl) as hand-typed code. Standalone nvim config, no plugins.
+-- Env: CUCKCODING_REPLAY=<minutes>  CUCKCODING_EVENTS=<path>  CUCKCODING_HOME=<dir>
+--      CUCKCODING_DEBUG=<logfile>  CUCKCODING_SPEED=<n, 1=human>  CUCKCODING_DUMP=<file> (test: dump buffer + quit when idle)
+vim.cmd("syntax on")
+vim.cmd("filetype plugin on")
+vim.o.termguicolors = true
+pcall(vim.cmd, "colorscheme habamax")
+vim.o.number = true
+vim.o.swapfile = false
+vim.o.backup = false
+vim.o.writebackup = false
+vim.o.undofile = false
+vim.o.shada = ""
+vim.o.scrolloff = 999 -- keeps the cursor line centered
+vim.o.wrap = false
+vim.o.cursorline = true
+vim.o.showcmd = false
+vim.o.showmode = false
+vim.o.ruler = false
+vim.o.laststatus = 0
+vim.o.mouse = ""
+vim.opt.shortmess:append("I")
+vim.o.tabstop = 4
+vim.o.shiftwidth = 4
+
+local uv = vim.uv or vim.loop
+local HOME = os.getenv("HOME") or ""
+local DATA = os.getenv("CUCKCODING_HOME") or (HOME .. "/.cuckcoding")
+local EVENTS = os.getenv("CUCKCODING_EVENTS") or (DATA .. "/events.jsonl")
+local DEBUG = os.getenv("CUCKCODING_DEBUG")
+local REPLAY = tonumber(os.getenv("CUCKCODING_REPLAY") or "")
+local SPEED = math.max(0.1, tonumber(os.getenv("CUCKCODING_SPEED") or "1") or 1)
+local DUMP = os.getenv("CUCKCODING_DUMP")
+local processed = 0
+
+local function dbg(msg)
+  if not DEBUG then return end
+  local f = io.open(DEBUG, "a")
+  if f then f:write(os.date("%H:%M:%S ") .. msg .. "\n"); f:close() end
+end
+
+math.randomseed(os.time() + (uv.hrtime() % 100000))
+
+vim.api.nvim_set_hl(0, "LtDel", { bg = "#6b1d1d", fg = "#ffb4b4" })
+vim.api.nvim_set_hl(0, "LtNew", { bg = "#1d4d2b" })
+vim.api.nvim_set_hl(0, "LtIdle", { fg = "#8a8a8a", italic = true })
+vim.api.nvim_set_hl(0, "WinBar", { bg = "#303030", fg = "#d0d0d0", bold = true })
+vim.api.nvim_set_hl(0, "WinBarNC", { bg = "#303030", fg = "#d0d0d0", bold = true })
+
+local win = vim.api.nvim_get_current_win()
+local buf = vim.api.nvim_get_current_buf()
+vim.bo[buf].buftype = "nofile"
+vim.bo[buf].bufhidden = "hide"
+vim.bo[buf].swapfile = false
+local ns = vim.api.nvim_create_namespace("cuckcoding")
+
+vim.keymap.set("n", "q", "<Cmd>qa!<CR>", { silent = true })
+vim.keymap.set("n", "<C-c>", "<Cmd>qa!<CR>", { silent = true })
+
+-- state ----------------------------------------------------------------
+local queue = {}
+local cur = { agent = "", file = "", tool = "" }
+local last_activity = uv.hrtime()
+local showing_idle = false
+
+local function short(p)
+  if HOME ~= "" and (p == HOME or p:sub(1, #HOME + 1) == HOME .. "/") then return "~" .. p:sub(#HOME + 1) end
+  return p
+end
+
+local function winbar()
+  local s
+  if cur.file == "" then
+    s = "  cuckcoding  (" .. #queue .. " queued)"
+  else
+    s = string.format("  %s   %s   %s   (%d queued)", cur.agent, short(cur.file), cur.tool, #queue)
+  end
+  s = s:gsub("%%", "%%%%")
+  pcall(function() vim.wo[win].winbar = s end)
+end
+
+local function set_lines(lines)
+  vim.bo[buf].modifiable = true
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+end
+
+local function read_file(p)
+  local f = io.open(p, "rb")
+  if not f then return nil end
+  local d = f:read("*a"); f:close()
+  return d
+end
+
+local function set_ft(path)
+  local ft = vim.filetype.match({ filename = path })
+  vim.bo[buf].filetype = ft or ""
+  if not ft then vim.bo[buf].syntax = "off" end
+end
+
+local function idle_screen()
+  showing_idle = true
+  cur = { agent = "", file = "", tool = "" }
+  vim.bo[buf].filetype = ""
+  vim.bo[buf].syntax = "off"
+  local h = vim.api.nvim_win_get_height(win)
+  local w = vim.api.nvim_win_get_width(win)
+  local msg = "waiting for your agent to do your job…"
+  local pad = math.max(0, math.floor((w - 8 - vim.fn.strdisplaywidth(msg)) / 2))
+  local lines = {}
+  for _ = 1, math.max(0, math.floor(h / 2) - 1) do lines[#lines + 1] = "" end
+  lines[#lines + 1] = string.rep(" ", pad) .. msg
+  set_lines(lines)
+  vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  vim.api.nvim_buf_add_highlight(buf, ns, "LtIdle", #lines - 1, 0, -1)
+  vim.wo[win].number = false
+  vim.wo[win].cursorline = false
+  winbar()
+end
+
+local function show_text(text, path)
+  showing_idle = false
+  vim.wo[win].number = true
+  vim.wo[win].cursorline = true
+  pcall(vim.api.nvim_buf_set_name, buf, path)
+  set_ft(path)
+  set_lines(vim.split(text, "\n", { plain = true }))
+  vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+end
+
+local function buf_text()
+  return table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+end
+
+-- coroutine helpers ----------------------------------------------------
+local function resume(co)
+  local ok, err = coroutine.resume(co)
+  if not ok then dbg("ERROR " .. tostring(err)) end
+end
+local function sleep(ms)
+  local co = coroutine.running()
+  vim.defer_fn(function() resume(co) end, math.max(1, math.floor(ms / SPEED)))
+  coroutine.yield()
+end
+
+local function pos_to_rc(text, pos) -- pos: 1-based byte index -> 0-based row, byte col
+  local prefix = text:sub(1, pos - 1)
+  local _, nl = prefix:gsub("\n", "")
+  local lastnl = prefix:match(".*()\n")
+  local col = lastnl and (#prefix - lastnl) or #prefix
+  return nl, col
+end
+
+local function set_cursor(row, col)
+  pcall(vim.api.nvim_win_set_cursor, win, { row + 1, col })
+end
+
+-- split text into typing units: {str, instant}
+local function units_of(s)
+  local u, i, n = {}, 1, #s
+  while i <= n do
+    local c = s:sub(i, i)
+    if c == " " or c == "\t" then
+      local j = i
+      while j < n and (s:sub(j + 1, j + 1) == " " or s:sub(j + 1, j + 1) == "\t") do j = j + 1 end
+      if j > i then
+        u[#u + 1] = { s:sub(i, j), true }
+        i = j + 1
+      else
+        u[#u + 1] = { c, false }
+        i = i + 1
+      end
+    elseif c == "\n" then
+      u[#u + 1] = { "\n", false }
+      i = i + 1
+    else
+      local b = c:byte()
+      local len = (b >= 240 and 4) or (b >= 224 and 3) or (b >= 192 and 2) or 1
+      u[#u + 1] = { s:sub(i, i + len - 1), false }
+      i = i + len
+    end
+  end
+  return u
+end
+
+-- human typing model ----------------------------------------------------
+local ns_cur = vim.api.nvim_create_namespace("cuckcoding_cursor")
+vim.api.nvim_set_hl(0, "LtCur", { bg = "#e0e0e0", fg = "#101010" })
+vim.o.guicursor = "n-v-c-i:block-blinkon0"
+
+local function show_cursor(row, col)
+  vim.api.nvim_buf_clear_namespace(buf, ns_cur, 0, -1)
+  local line = vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or ""
+  if col < #line then
+    local b = line:byte(col + 1)
+    local len = (b >= 240 and 4) or (b >= 224 and 3) or (b >= 192 and 2) or 1
+    pcall(vim.api.nvim_buf_set_extmark, buf, ns_cur, row, col, { end_col = math.min(#line, col + len), hl_group = "LtCur" })
+  else
+    pcall(vim.api.nvim_buf_set_extmark, buf, ns_cur, row, col, { virt_text = { { " ", "LtCur" } }, virt_text_pos = "overlay" })
+  end
+end
+
+local function clear_cursor() vim.api.nvim_buf_clear_namespace(buf, ns_cur, 0, -1) end
+
+local function randn() -- standard normal
+  return math.sqrt(-2 * math.log(1 - math.random())) * math.cos(2 * math.pi * math.random())
+end
+local function rnd(a, b) return a + math.random() * (b - a) end
+
+local FAST = {}
+for w in ([[if end local return def the function then do for in and or not else elseif nil true false let const var fn is of to a an it as on at be]]):gmatch("%S+") do FAST[w] = true end
+
+local KEYS = {}
+do
+  local rows = { "qwertyuiop", "asdfghjkl", "zxcvbnm" }
+  for r, row in ipairs(rows) do
+    for c = 1, #row do
+      local nb = {}
+      local function add(rr, cc)
+        local rw = rows[rr]
+        if rw and cc >= 1 and cc <= #rw and not (rr == r and cc == c) then nb[#nb + 1] = rw:sub(cc, cc) end
+      end
+      add(r, c - 1); add(r, c + 1); add(r - 1, c); add(r - 1, c + 1); add(r + 1, c - 1); add(r + 1, c)
+      KEYS[row:sub(c, c)] = nb
+    end
+  end
+end
+
+-- build steps for text: { {s=str | del=true, d=delay_ms_before} }
+local function build_steps(text, allow_typos)
+  local steps = {}
+  local n, i = #text, 1
+  local pending = 0 -- delay carried to next visible char
+  local bol = true -- at beginning of line (indent is instant)
+  local fast_word = false
+  local line_has_bs = false
+  local function push(s, d) steps[#steps + 1] = { s = s, d = d } end
+  while i <= n do
+    local c = text:sub(i, i)
+    if c == "\n" then
+      push("\n", pending); pending = rnd(250, 600); bol = true
+      local e = text:find("\n", i + 1, true) or (n + 1)
+      line_has_bs = text:sub(i + 1, e - 1):find("\\", 1, true) ~= nil
+      i = i + 1
+    elseif (c == " " or c == "\t") and bol then
+      local j = i
+      while j < n and (text:sub(j + 1, j + 1) == " " or text:sub(j + 1, j + 1) == "\t") do j = j + 1 end
+      push(text:sub(i, j), 0)
+      i = j + 1
+    else
+      if i == 1 then
+        local e = text:find("\n", 1, true) or (n + 1)
+        line_has_bs = text:sub(1, e - 1):find("\\", 1, true) ~= nil
+      end
+      bol = false
+      if c == " " or c == "\t" then
+        push(c, pending); pending = rnd(60, 120)
+        i = i + 1
+      elseif c:match("[%w_]") then
+        local w = text:match("^[%w_]+", i)
+        local mult = FAST[w] and 0.65 or 1
+        if pending == 0 and math.random() < 1 / 25 then pending = rnd(400, 900) end
+        for k = 1, #w do
+          local ch = w:sub(k, k)
+          local d = (k == 1) and pending or math.exp(math.log(42) + 0.35 * randn()) * mult
+          if k > 1 then d = math.min(130, math.max(25, d)) end
+          pending = 0
+          if allow_typos and not line_has_bs and ch:match("%a") and math.random() < 1 / 60 and KEYS[ch:lower()] then
+            local nb = KEYS[ch:lower()]
+            local wrong = nb[math.random(#nb)]
+            if ch:match("%u") then wrong = wrong:upper() end
+            push(wrong, d)
+            steps[#steps + 1] = { del = true, d = rnd(150, 300) }
+            push(ch, rnd(40, 90))
+          else
+            push(ch, d)
+          end
+        end
+        i = i + #w
+      else
+        local b = c:byte()
+        local len = (b >= 240 and 4) or (b >= 224 and 3) or (b >= 192 and 2) or 1
+        local ch = text:sub(i, i + len - 1)
+        local d = pending
+        if ch:match("^[%(%[{=]$") then d = d + rnd(40, 120) end
+        if d == 0 then d = math.max(25, math.min(130, math.exp(math.log(55) + 0.3 * randn()))) end
+        push(ch, d)
+        pending = 0
+        if ch:match("^[,;:%.%)%]}]$") then pending = rnd(120, 250) end
+        i = i + len
+      end
+    end
+  end
+  return steps
+end
+
+-- type `text` at (row,col); returns end row,col. cap = max seconds for the human part.
+local function type_text(text, row, col, cap)
+  local fast = #queue > 10
+  local scale = 1
+  local rest = nil
+  if #queue > 5 then scale = 0.5 end
+  if #text > 3000 then
+    -- first ~400 chars human (cut at a line end), the rest line by line
+    local cut = text:find("\n", 400, true) or #text
+    rest = text:sub(cut + 1)
+    text = text:sub(1, cut)
+    cap = math.min(cap, 8)
+  end
+  local steps = (fast and {}) or build_steps(text, true)
+  if fast then rest = (rest and (text .. rest)) or text; text = "" end
+  local total = 0
+  for _, st in ipairs(steps) do total = total + st.d end
+  if total * scale > cap * 1000 then scale = cap * 1000 / total end
+  if scale < 0.3 then -- fast-forward: drop typo corrections
+    local ns2 = {}
+    for _, st in ipairs(steps) do ns2[#ns2 + 1] = st end
+    steps = {}
+    local k = 1
+    while k <= #ns2 do
+      local st = ns2[k]
+      if ns2[k + 1] and ns2[k + 1].del then k = k + 2 -- skip wrong char + delete
+      else steps[#steps + 1] = st; k = k + 1 end
+    end
+  end
+  local deadline = uv.hrtime() + (cap + 2) * 1e9
+  local acc = 0
+  local function ins(s)
+    local parts = vim.split(s, "\n", { plain = true })
+    vim.api.nvim_buf_set_text(buf, row, col, row, col, parts)
+    if #parts > 1 then row = row + #parts - 1; col = #parts[#parts] else col = col + #s end
+  end
+  for _, st in ipairs(steps) do
+    acc = acc + st.d * scale
+    if uv.hrtime() > deadline then acc = 0 end
+    if acc >= 4 then
+      set_cursor(row, col); show_cursor(row, col)
+      sleep(acc); acc = 0
+    end
+    if st.del then
+      if col > 0 then
+        vim.api.nvim_buf_set_text(buf, row, col - 1, row, col, { "" })
+        col = col - 1
+      end
+    else
+      ins(st.s)
+    end
+    set_cursor(row, col)
+  end
+  if rest and rest ~= "" then
+    local lines = {}
+    for line in (rest .. "\n"):gmatch("(.-)\n") do lines[#lines + 1] = line end
+    local per = math.min(40, 4000 / math.max(1, #lines))
+    if fast then per = math.min(per, 15) end
+    for k = 1, #lines do
+      local s = lines[k] .. ((k < #lines) and "\n" or "")
+      ins(s)
+      set_cursor(row, col); show_cursor(row, col)
+      sleep(per)
+    end
+  end
+  show_cursor(row, col)
+  return row, col
+end
+
+local function find_plain(h, n, init)
+  return h:find(n, init or 1, true)
+end
+
+local function replace_first(h, a, b)
+  local s, e = find_plain(h, a)
+  if not s then return nil end
+  return h:sub(1, s - 1) .. b .. h:sub(e + 1), s
+end
+
+local function replace_all_plain(h, a, b)
+  local out, i = {}, 1
+  while true do
+    local s, e = find_plain(h, a, i)
+    if not s then break end
+    out[#out + 1] = h:sub(i, s - 1); out[#out + 1] = b
+    i = e + 1
+  end
+  out[#out + 1] = h:sub(i)
+  return table.concat(out)
+end
+
+local function cap_for(base)
+  local c = base
+  if #queue > 10 then c = math.min(c, 2) end
+  return c
+end
+
+-- event handlers -------------------------------------------------------
+local function do_write(ev)
+  show_text("", ev.file)
+  sleep(300)
+  local text = ev.content or ""
+  type_text(text, 0, 0, cap_for(12))
+  clear_cursor()
+  dbg(string.format("done Write %s equal=%s", ev.file, tostring(buf_text() == text)))
+end
+
+local function do_edit(ev)
+  local old, new = ev.old or "", ev.new or ""
+  local disk = read_file(ev.file)
+  if not disk then dbg("skip Edit (no file) " .. tostring(ev.file)); return end
+  local before, pos, mode
+  if new ~= "" and not ev.replace_all and find_plain(disk, new) and old ~= "" then
+    before, pos = replace_first(disk, new, old)
+    mode = "reconstruct"
+  elseif old ~= "" and find_plain(disk, old) then
+    before, pos = disk, (find_plain(disk, old))
+    mode = "ondisk-old"
+  end
+  if not before then
+    show_text(disk, ev.file)
+    -- flash new lines if located
+    local s = new ~= "" and find_plain(disk, new)
+    if s then
+      local r1, c1 = pos_to_rc(disk, s)
+      local r2, c2 = pos_to_rc(disk, s + #new)
+      set_cursor(r1, c1)
+      pcall(vim.api.nvim_buf_set_extmark, buf, ns, r1, c1, { end_row = r2, end_col = c2, hl_group = "LtNew" })
+      sleep(900)
+      vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+    end
+    dbg("done Edit(flash) " .. ev.file)
+    return
+  end
+  show_text(before, ev.file)
+  local r, c = pos_to_rc(before, pos)
+  set_cursor(r, c)
+  show_cursor(r, c)
+  sleep(rnd(500, 900) * (#queue > 5 and 0.5 or 1))
+  -- replace_all: other occurrences are not animated; only the located one, rest stay as in the final file
+  local r2, c2 = pos_to_rc(before, pos + #old)
+  pcall(vim.api.nvim_buf_set_extmark, buf, ns, r, c, { end_row = r2, end_col = c2, hl_group = "LtDel" })
+  sleep(300)
+  vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  vim.api.nvim_buf_set_text(buf, r, c, r2, c2, { "" })
+  set_cursor(r, c)
+  show_cursor(r, c)
+  sleep(80)
+  type_text(new, r, c, cap_for(12))
+  clear_cursor()
+  if ev.replace_all and mode == "reconstruct" then
+    -- bring remaining occurrences to final state instantly
+    local final = read_file(ev.file)
+    if final and buf_text() ~= final then show_text(final, ev.file) end
+  end
+  dbg(string.format("done Edit(%s) %s equal=%s", mode, ev.file, tostring(buf_text() == disk)))
+end
+
+local function process(ev)
+  last_activity = uv.hrtime()
+  cur = { agent = ev.agent or "?", file = ev.file or "", tool = ev.tool or "" }
+  winbar()
+  local ok, err = pcall(function()
+    if ev.tool == "Write" then do_write(ev) else do_edit(ev) end
+  end)
+  if not ok then dbg("ERROR process " .. tostring(err)) end
+  last_activity = uv.hrtime()
+  processed = processed + 1
+end
+
+-- main loop coroutine ----------------------------------------------------
+local main = coroutine.create(function()
+  while true do
+    if #queue > 0 then
+      local ev = table.remove(queue, 1)
+      process(ev)
+      winbar()
+      sleep(#queue > 10 and 150 or 600)
+    else
+      if DUMP and processed > 0 then -- test mode: write the buffer out and quit
+        local f = io.open(DUMP, "w")
+        if f then f:write(buf_text()); f:close() end
+        vim.cmd("qa!")
+      end
+      if not showing_idle and (uv.hrtime() - last_activity) > 8e9 then idle_screen() end
+      sleep(100)
+    end
+  end
+end)
+
+-- poller -----------------------------------------------------------------
+local offset = 0
+local partial = ""
+
+local function push_line(line)
+  if line == "" then return end
+  local ok, ev = pcall(vim.json.decode, line)
+  if ok and type(ev) == "table" and ev.file and ev.tool then
+    if not REPLAY_CUTOFF or (ev.ts or 0) >= REPLAY_CUTOFF then
+      queue[#queue + 1] = ev
+      dbg("queued " .. tostring(ev.tool) .. " " .. tostring(ev.file))
+    end
+  end
+end
+
+local function poll()
+  local st = uv.fs_stat(EVENTS)
+  if not st then offset = 0; return end
+  if st.size < offset then offset = 0; partial = "" end -- rotated
+  if st.size == offset then return end
+  local fd = uv.fs_open(EVENTS, "r", 438)
+  if not fd then return end
+  local data = uv.fs_read(fd, st.size - offset, offset)
+  uv.fs_close(fd)
+  if not data then return end
+  offset = offset + #data
+  data = partial .. data
+  local lines = vim.split(data, "\n", { plain = true })
+  partial = table.remove(lines)
+  for _, l in ipairs(lines) do push_line(l) end
+  winbar()
+end
+
+REPLAY_CUTOFF = nil
+local st0 = uv.fs_stat(EVENTS)
+if REPLAY then
+  REPLAY_CUTOFF = os.time() - REPLAY * 60
+  offset = 0
+  -- do not apply a multi-MB backlog blindly: poll() filters by ts
+else
+  offset = st0 and st0.size or 0
+end
+
+idle_screen()
+winbar()
+local timer = uv.new_timer()
+timer:start(50, 200, vim.schedule_wrap(function()
+  local ok, err = pcall(poll)
+  if not ok then dbg("ERROR poll " .. tostring(err)) end
+end))
+vim.schedule(function() resume(main) end)
+dbg("started events=" .. EVENTS .. " offset=" .. offset)

@@ -1,0 +1,115 @@
+#!/bin/sh
+# cuckcoding installer. Idempotent. Works from a checkout (sh install.sh) or piped:
+#   curl -fsSL https://raw.githubusercontent.com/shepherd2047/cuckcoding/main/install.sh | sh -s -- --yes
+# Flags: --yes (never prompt, install missing Neovim), --no-deps (never touch package managers), --help
+# Env:   CUCKCODING_HOME (data dir, default ~/.cuckcoding)  CUCKCODING_BIN_DIR (default ~/.local/bin)
+#        CUCKCODING_SRC (use this checkout)  CUCKCODING_TARBALL_URL (override download)
+#        CUCKCODING_NVIM (neovim binary name)
+set -eu
+
+YES=0; NODEPS=0
+for a in "$@"; do
+  case "$a" in
+    -y|--yes) YES=1 ;;
+    --no-deps) NODEPS=1 ;;
+    -h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "install.sh: unknown flag $a" >&2; exit 2 ;;
+  esac
+done
+
+DATA="${CUCKCODING_HOME:-$HOME/.cuckcoding}"
+APP="${CUCKCODING_APP:-$DATA/app}"
+BINDIR="${CUCKCODING_BIN_DIR:-$HOME/.local/bin}"
+NVIM="${CUCKCODING_NVIM:-nvim}"
+TARBALL="${CUCKCODING_TARBALL_URL:-https://github.com/shepherd2047/cuckcoding/archive/refs/heads/main.tar.gz}"
+say() { printf 'cuckcoding: %s\n' "$*"; }
+
+# ---- python3 -----------------------------------------------------------
+if ! command -v python3 >/dev/null 2>&1; then
+  say "python3 is required but missing. Install it (macOS: brew install python3; Debian/Ubuntu: sudo apt-get install -y python3) and re-run."
+  exit 1
+fi
+
+# ---- neovim >= 0.9 -------------------------------------------------------
+nvim_ok() {
+  command -v "$NVIM" >/dev/null 2>&1 || return 1
+  v=$("$NVIM" --version 2>/dev/null | sed -n '1s/^NVIM v\([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
+  [ -n "$v" ] || return 1
+  set -- $v
+  [ "$1" -gt 0 ] || [ "$2" -ge 9 ]
+}
+
+if nvim_ok; then
+  say "neovim ok ($("$NVIM" --version | head -1))"
+elif [ "$NODEPS" = 1 ]; then
+  say "neovim >= 0.9 missing; skipping install (--no-deps). The typing view needs it; 'cuckcoding diff' works without."
+else
+  SUDO=""; [ "$(id -u)" = 0 ] || SUDO="sudo "
+  if command -v brew >/dev/null 2>&1; then CMD="brew install neovim"
+  elif command -v apt-get >/dev/null 2>&1; then CMD="${SUDO}apt-get install -y neovim"
+  elif command -v dnf >/dev/null 2>&1; then CMD="${SUDO}dnf install -y neovim"
+  elif command -v pacman >/dev/null 2>&1; then CMD="${SUDO}pacman -S --noconfirm neovim"
+  else CMD=""; fi
+  if [ -z "$CMD" ]; then
+    say "neovim >= 0.9 missing and no known package manager found. Install it from https://neovim.io and re-run."
+  else
+    say "neovim >= 0.9 is missing. I would run: $CMD"
+    GO=0
+    if [ "$YES" = 1 ]; then GO=1
+    elif [ -r /dev/tty ] && [ -w /dev/tty ]; then
+      printf 'Run it now? [y/N] ' >/dev/tty
+      read ans </dev/tty || ans=n
+      case "$ans" in y|Y|yes) GO=1 ;; esac
+    fi
+    if [ "$GO" = 1 ]; then
+      say "running: $CMD"
+      sh -c "$CMD" || say "neovim install failed; continuing (diff view still works)"
+      nvim_ok || say "neovim still not >= 0.9 (distro packages can be old; see https://neovim.io)"
+    else
+      say "skipped. Run it yourself: $CMD"
+    fi
+  fi
+fi
+
+# ---- locate sources -----------------------------------------------------
+SRC="${CUCKCODING_SRC:-}"
+TMP=""
+if [ -z "$SRC" ]; then
+  D=$(cd "$(dirname "$0")" 2>/dev/null && pwd || true)
+  if [ -n "$D" ] && [ -f "$D/lib/cc.py" ]; then SRC="$D"; fi
+fi
+if [ -z "$SRC" ]; then
+  TMP=$(mktemp -d)
+  trap 'rm -rf "$TMP"' EXIT
+  say "downloading $TARBALL"
+  if command -v curl >/dev/null 2>&1; then curl -fsSL "$TARBALL" -o "$TMP/src.tgz"
+  elif command -v wget >/dev/null 2>&1; then wget -q "$TARBALL" -O "$TMP/src.tgz"
+  else say "need curl or wget to download"; exit 1; fi
+  mkdir "$TMP/x" && tar -xzf "$TMP/src.tgz" -C "$TMP/x" --strip-components=1
+  SRC="$TMP/x"
+fi
+[ -f "$SRC/lib/cc.py" ] || { say "bad source dir: $SRC"; exit 1; }
+
+# ---- copy files ------------------------------------------------------------
+mkdir -p "$DATA"
+rm -rf "$APP"
+mkdir -p "$APP"
+cp -R "$SRC/bin" "$SRC/lib" "$APP/"
+find "$APP" -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null || true
+chmod +x "$APP/bin/cuckcoding" "$APP/lib/hook.sh"
+say "installed files to $APP"
+
+# ---- put on PATH -----------------------------------------------------------
+mkdir -p "$BINDIR"
+ln -sf "$APP/bin/cuckcoding" "$BINDIR/cuckcoding"
+say "linked $BINDIR/cuckcoding"
+case ":$PATH:" in
+  *":$BINDIR:"*) ;;
+  *) say "WARNING: $BINDIR is not on your PATH. Add this to your shell profile:  export PATH=\"$BINDIR:\$PATH\"" ;;
+esac
+
+# ---- register adapters, then doctor ---------------------------------------
+export CUCKCODING_HOME="$DATA" CUCKCODING_APP="$APP" CUCKCODING_BIN_DIR="$BINDIR"
+python3 -I "$APP/lib/cc.py" setup
+python3 -I "$APP/lib/cc.py" doctor || say "doctor reported problems (see above)"
+say "done. In a separate terminal, run:  cuckcoding"
