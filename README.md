@@ -55,6 +55,7 @@ Put that window next to your agent's window and leave it open. To close it, clic
 cuckcoding                 # typing view: edits replayed keystroke by keystroke (q quits); plays a demo the first time
 cuckcoding open            # open the viewer in a NEW terminal window (an agent can run this for you)
 cuckcoding --plain         # force the built-in Python viewer (used automatically without Neovim)
+cuckcoding --mute          # start muted
 cuckcoding demo            # replay the built-in demo any time (--no-demo skips the first-run one)
 cuckcoding --replay 30     # ...starting 30 minutes back
 cuckcoding diff            # plain colored diff stream (no Neovim needed)
@@ -64,6 +65,8 @@ cuckcoding doctor          # check that everything works
 cuckcoding clear           # empty the logs
 cuckcoding uninstall       # remove everything, restore settings.json
 ```
+
+Soft MacBook-ish key clicks; press m to mute.
 
 ## How it works
 

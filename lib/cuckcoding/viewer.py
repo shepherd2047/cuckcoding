@@ -117,13 +117,20 @@ def typing(args):
         i = args.index("--replay")
         replay = args[i + 1] if i + 1 < len(args) else "30"
     force_demo = "demo" in args
+    if "--mute" in args:
+        from . import sound
+        st = sound.load()
+        st["muted"] = True
+        sound.save(st)
     exe = shutil.which(nvim_cmd())
     plain_mode = "--plain" in args or not exe or not nvim_ok(exe)
     env = dict(os.environ, CUCKCODING_EVENTS=common.events_path(), CUCKCODING_HOME=common.data_dir())
+    env["CUCKCODING_PY"] = sys.executable or "python3"  # typing.lua starts the sound helper with it
     if replay:
         env["CUCKCODING_REPLAY"] = replay
     watch_dir = args[args.index("--dir") + 1] if "--dir" in args and args.index("--dir") + 1 < len(args) else None
-    register_watch_dir(watch_dir)
+    if watch_dir:  # the git-poll fallback is opt-in now (hooks see shell changes); `--dir` asks for it
+        register_watch_dir(watch_dir)
     started = start_watcher()
     _die_cleanly()
     try:

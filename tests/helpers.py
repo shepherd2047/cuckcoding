@@ -24,6 +24,7 @@ class Sandbox(unittest.TestCase):
                 del os.environ[k]
         os.environ["HOME"] = self.home
         os.environ["USERPROFILE"] = self.home  # Windows
+        os.environ["CUCKCODING_NO_SOUND"] = "1"  # tests never make noise
         self.data = os.path.join(self.home, ".cuckcoding")
 
     def tearDown(self):

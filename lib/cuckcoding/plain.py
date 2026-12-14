@@ -174,7 +174,8 @@ def header_text(agent, file, tool, queue, width):
 
 # ---- the viewer ----------------------------------------------------------------
 class Viewer:
-    def __init__(self, out=None, size=None, sleep=None, getkey=None, speed=1.0, rng=None, banner=None):
+    def __init__(self, out=None, size=None, sleep=None, getkey=None, speed=1.0, rng=None, banner=None, sound=None):
+        self.sound = sound  # sound.Player or None (silent; tests never make noise)
         self.out = out or sys.stdout.write
         self.size = size or (lambda: tuple(shutil.get_terminal_size((80, 24))))
         self._sleep = sleep or time.sleep
@@ -208,6 +209,12 @@ class Viewer:
         k = self.getkey()
         if k in ("q", "Q", "\x03", "\x04"):
             raise Quit()
+        if k and self.sound and self.sound.handle_key(k):
+            self.draw()
+
+    def click(self, name="key"):
+        if self.sound:
+            self.sound.play(name)
 
     # -- rendering
     def frame(self):
@@ -216,6 +223,9 @@ class Viewer:
         h = max(5, h)
         rows = []  # list of (visual line string)
         head = header_text(*self.cur, len(self.queue), w)
+        mark = self.sound.status() if self.sound else ""
+        if mark and w >= 30:
+            head = head[: w - 1 - len(mark) - 3].ljust(w - 1 - len(mark) - 1) + mark
         head = head[: w - 1]
         out = [C_HEAD + head.ljust(w - 1) + RESET]
         body_h = h - 1
@@ -328,6 +338,9 @@ class Viewer:
                 self.draw()
                 self.sleep(acc)
                 acc = 0
+                if scale >= 0.3:  # instant runs and fast-forward stay silent
+                    from . import sound as _s
+                    self.click("backspace" if ch is None else (_s.sound_for(ch) or "key"))
             if ch is None:
                 if self.pos > 0:
                     self.text = self.text[: self.pos - 1] + self.text[self.pos:]
@@ -343,6 +356,8 @@ class Viewer:
                 self.text = self.text[: self.pos] + s + self.text[self.pos:]
                 self.pos += len(s)
                 self.draw()
+                if k % 8 == 0:  # fast-forward: a click every few lines
+                    self.click("return")
                 self.sleep(per)
         self.draw()
 
@@ -425,14 +440,14 @@ class Viewer:
 
 
 def run(events_path=None, replay=None, banner=None, until_idle=False, speed=None, out=None, size=None,
-        getkey=None, sleep=None, rng=None):
+        getkey=None, sleep=None, rng=None, sound=None):
     """Main loop. Returns the viewer (tests inspect .text). until_idle: stop once the queue is drained."""
     if speed is None:
         try:
             speed = float(os.environ.get("CUCKCODING_SPEED") or 1)
         except ValueError:
             speed = 1.0
-    v = Viewer(out=out, size=size, sleep=sleep, getkey=getkey, speed=speed, rng=rng, banner=banner)
+    v = Viewer(out=out, size=size, sleep=sleep, getkey=getkey, speed=speed, rng=rng, banner=banner, sound=sound)
     path = events_path or common.events_path()
     cutoff = time.time() - float(replay) * 60 if replay else None
     try:
@@ -544,7 +559,11 @@ def run_terminal(events_path=None, replay=None, banner=None, until_idle=False):
     quit_early = False
     try:
         with Keys() as keys:
-            v = run(events_path, replay, banner, until_idle, out=out, getkey=keys)
+            snd = None
+            if not os.environ.get("CUCKCODING_NO_SOUND"):
+                from . import sound
+                snd = sound.Player()
+            v = run(events_path, replay, banner, until_idle, out=out, getkey=keys, sound=snd)
             quit_early = getattr(v, "quit", False)
     except KeyboardInterrupt:
         quit_early = True

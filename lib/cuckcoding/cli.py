@@ -255,13 +255,13 @@ def main(argv):
         from . import viewer
         return viewer.typing([])
     if argv[0] in ("-h", "--help", "help"):
-        print("usage: cuckcoding [--replay N | open | demo | --no-demo | --plain | diff [--replay N] | clear | doctor | uninstall | watch-git DIR | version]")
+        print("usage: cuckcoding [--replay N | open | demo | --no-demo | --plain | --mute | diff [--replay N] | clear | doctor | uninstall | watch-git DIR | version]")
         return 0
     c, rest = argv[0], argv[1:]
     if c in ("diff",):
         from . import viewer
         return viewer.diff(rest)
-    if c in ("type", "--replay", "--no-demo", "--plain", "--dir"):
+    if c in ("type", "--replay", "--no-demo", "--plain", "--dir", "--mute"):
         from . import viewer
         return viewer.typing(argv[1:] if c == "type" else argv)
     if c == "demo":

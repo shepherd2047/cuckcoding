@@ -62,6 +62,67 @@ local ns = vim.api.nvim_create_namespace("cuckcoding")
 vim.keymap.set("n", "q", "<Cmd>qa!<CR>", { silent = true })
 vim.keymap.set("n", "<C-c>", "<Cmd>qa!<CR>", { silent = true })
 
+-- sound: a persistent Python helper reads one sound name per line (see cuckcoding/sound.py) ----------
+local snd = { on = false, muted = false, vol = 0.5, stdin = nil, last = 0 }
+local winbar -- forward declaration
+do
+  local src = debug.getinfo(1, "S").source:gsub("^@", "")
+  local helper = vim.fn.fnamemodify(src, ":h") .. "/cuckcoding/sound.py"
+  if not os.getenv("CUCKCODING_NO_SOUND") and uv.fs_stat(helper) then
+    local stdin, stdout = uv.new_pipe(false), uv.new_pipe(false)
+    local ok, handle = pcall(uv.spawn, os.getenv("CUCKCODING_PY") or "python3", {
+      args = { "-I", helper }, stdio = { stdin, stdout, nil },
+    }, function() snd.on = false end)
+    if ok and handle then
+      snd.stdin = stdin
+      stdout:read_start(function(err, data)
+        if err or not data then return end
+        local a, m, v = data:match("state (%d) (%d) ([%d%.]+)")
+        if a then
+          snd.on, snd.muted, snd.vol = a == "1", m == "1", tonumber(v) or 0.5
+          vim.schedule(function() if winbar then winbar() end end)
+        end
+      end)
+      vim.api.nvim_create_autocmd("VimLeavePre", { callback = function()
+        pcall(function() stdin:write("quit\n") end)
+        pcall(function() handle:kill("sigterm") end)
+      end })
+    end
+  end
+end
+
+local function snd_send(line)
+  if snd.stdin then pcall(function() snd.stdin:write(line .. "\n") end) end
+end
+
+local function click(name) -- throttled; the helper throttles too
+  if not snd.on or snd.muted then return end
+  local now = uv.hrtime()
+  if now - snd.last < 40e6 then return end
+  snd.last = now
+  snd_send(name)
+end
+
+local function snd_mark()
+  if not snd.on then return "" end
+  return snd.muted and "🔇 muted" or "🔊"
+end
+
+vim.keymap.set("n", "m", function()
+  if not snd.on then return end
+  snd.muted = not snd.muted
+  snd_send("mute " .. (snd.muted and "1" or "0"))
+  winbar()
+end, { silent = true })
+local function snd_vol(d)
+  if not snd.on then return end
+  snd.vol = math.max(0, math.min(1, math.floor((snd.vol + d) * 100 + 0.5) / 100))
+  snd_send("vol " .. snd.vol)
+end
+vim.keymap.set("n", "-", function() snd_vol(-0.1) end, { silent = true })
+vim.keymap.set("n", "+", function() snd_vol(0.1) end, { silent = true })
+vim.keymap.set("n", "=", function() snd_vol(0.1) end, { silent = true })
+
 -- state ----------------------------------------------------------------
 local queue = {}
 local cur = { agent = "", file = "", tool = "" }
@@ -74,7 +135,7 @@ local function short(p)
   return p
 end
 
-local function winbar()
+function winbar()
   local s
   local w = vim.api.nvim_win_get_width(win)
   if cur.file == "" then
@@ -89,6 +150,8 @@ local function winbar()
     s = string.format("  %s   %s   %s   (%d queued)", cur.agent, short(cur.file), cur.tool, #queue)
   end
   s = s:gsub("%%", "%%%%")
+  local mark = snd_mark()
+  if mark ~= "" and w >= 30 then s = s .. "%=" .. mark .. " " end
   pcall(function() vim.wo[win].winbar = s end)
 end
 
@@ -348,6 +411,12 @@ local function type_text(text, row, col, cap)
     if acc >= 4 then
       set_cursor(row, col); show_cursor(row, col)
       sleep(acc); acc = 0
+      if scale >= 0.3 then -- instant runs and fast-forward stay silent
+        if st.del then click("backspace")
+        elseif st.s == " " then click("space")
+        elseif st.s == "\n" then click("return")
+        else click("key") end
+      end
     end
     if st.del then
       if col > 0 then
@@ -368,6 +437,7 @@ local function type_text(text, row, col, cap)
       local s = lines[k] .. ((k < #lines) and "\n" or "")
       ins(s)
       set_cursor(row, col); show_cursor(row, col)
+      if k % 8 == 1 then click("return") end -- fast-forward: a click every few lines
       sleep(per)
     end
   end
