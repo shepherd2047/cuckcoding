@@ -17,9 +17,8 @@ MIN_SECONDS = 12
 HELLO_WRITE = 'print("Hello, World!")\n'
 
 L1 = "# aww, your first program? I'll be gentle."
-FINAL = ("# by: Agent. you watched the whole thing.\n"
-         "# no agency? that's why you have an agent.\n"
-         "# go ask it for more. you like to watch.")
+FINAL = ("# don't worry, I'll take credit for both of us.\n"
+         "# now tell your agent what to build. it's waiting.")
 
 # (file key, tool, old, new). Edits are applied in order to compute the final on-disk state.
 EDITS = [
