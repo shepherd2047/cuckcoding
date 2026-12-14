@@ -180,6 +180,7 @@ end
 
 local function idle_screen()
   showing_idle = true
+  shown_file = nil
   cur = { agent = "", file = "", tool = "" }
   vim.bo[buf].filetype = ""
   vim.bo[buf].syntax = "off"
@@ -198,8 +199,11 @@ local function idle_screen()
   winbar()
 end
 
+local shown_file = nil -- file whose text is on screen (so a later edit can build on it when disk no longer has the old text)
+
 local function show_text(text, path)
   showing_idle = false
+  shown_file = path
   vim.wo[win].number = true
   vim.wo[win].cursorline = true
   pcall(vim.api.nvim_buf_set_name, buf, path)
@@ -499,6 +503,11 @@ local function do_edit(ev)
   elseif old ~= "" and find_plain(disk, old) then
     before, pos = disk, (find_plain(disk, old))
     mode = "ondisk-old"
+  elseif old ~= "" and shown_file == ev.file and find_plain(buf_text(), old) then
+    -- the file was rewritten later (demo ends by wiping it): build on what is on screen
+    before = buf_text()
+    pos = (find_plain(before, old))
+    mode = "onscreen-old"
   end
   if not before then
     show_text(disk, ev.file)

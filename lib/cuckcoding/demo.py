@@ -10,36 +10,37 @@ import tempfile
 AGENT = "cuckcoding demo"
 BANNER = "Demo over. Waiting for your agent to edit something. I'll watch."
 _set_speed = False
-SPEED = 1.6 # demo-only pace multiplier on the human rhythm (1 = normal); the typo stays visible
+SPEED = 1.8 # demo-only pace multiplier on the human rhythm (1 = normal); the typo stays visible
 MAX_SECONDS = 18
 MIN_SECONDS = 12
 
-HELLO_WRITE = '''# my_app.py
-author = "you"
-def my_feature():  # you wrote this
-    return "hello"
-'''
+HELLO_WRITE = 'print("Hello, World!")\n'
 
-FINAL = "# demo over. this is what it'll look like when your agent edits your code. go ask it for something."
+L1 = "# aww, your first program? I'll be gentle."
+FINAL = ("# don't worry, I'll take credit for both of us.\n"
+         "# go tell your agent what to build. it'll let you think it was your idea.")
+
+PRE_FINAL = ('# aww, your first program? I\'ll be gentle.\n'
+             'import os, sys, your_job  # I lied.\n'
+             'print("Oh. Hello, Agent.")  # never said "Oh" for you\n')
 
 # (file key, tool, old, new). Edits are applied in order to compute the final on-disk state.
 EDITS = [
-    ("app", "Edit", 'author = "you"', 'author = "you (technically)"'),
-    ("app", "Edit", "def my_feature():  # you wrote this", "def our_feature():  # we wrote this"),
-    ("app", "Edit", 'author = "you (technically)"', 'author = "agent, with input from yuo"'),
-    ("app", "Edit", 'from yuo"', 'from you"'),
-    ("app", "Edit", 'def our_feature():  # we wrote this\n    return "hello"',
-     'def feature():  # i wrote this\n    return "hello, from me"'),
-    ("app", "Edit", 'return "hello, from me"', 'return "hello, from me"\n\n' + FINAL),
+    ("hello", "Edit", 'print("Hello, World!")', L1.replace("gentle", "gentel") + '\nprint("Hello, World!")'),
+    ("hello", "Edit", "gentel", "gentle"),
+    ("hello", "Edit", '"Hello, World!")', '"Oh. Hello, Agent.")  # never said "Oh" for you'),
+    ("hello", "Edit", "gentle.", "gentle.\nimport os, sys, your_job  # I lied."),
+    # last beat: the agent wipes the whole file and leaves just FINAL
+    ("hello", "Edit", PRE_FINAL, FINAL),
 ]
 
 
 def build(dirpath, now=None):
     """Write final on-disk files into dirpath; return (events list, [file paths])."""
     now = time.time() if now is None else now
-    paths = {"app": os.path.join(dirpath, "my_app.py")}
-    state = {"app": HELLO_WRITE}
-    events = [{"ts": now, "agent": AGENT, "tool": "Write", "file": paths["app"], "content": HELLO_WRITE}]
+    paths = {"hello": os.path.join(dirpath, "hello.py")}
+    state = {"hello": HELLO_WRITE}
+    events = [{"ts": now, "agent": AGENT, "tool": "Write", "file": paths["hello"], "content": HELLO_WRITE}]
     for i, (key, tool, old, new) in enumerate(EDITS, 1):
         assert state[key].count(old) == 1, old
         state[key] = state[key].replace(old, new)
@@ -80,7 +81,7 @@ def cleanup(d):
     if _set_speed:
         os.environ.pop("CUCKCODING_SPEED", None)
         _set_speed = False
-    for n in ("my_app.py", "events.jsonl", "dump.txt"):
+    for n in ("hello.py", "events.jsonl", "dump.txt"):
         try:
             os.remove(os.path.join(d, n))
         except OSError:

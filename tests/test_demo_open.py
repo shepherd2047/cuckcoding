@@ -15,15 +15,15 @@ class DemoTests(Sandbox):
         d = os.path.join(self.tmp, "dd")
         os.makedirs(d)
         events, files = demo.build(d)
-        self.assertEqual(len(events), 7)  # one Write + 6 edits
+        self.assertEqual(len(events), 6)  # one Write + 5 edits
         self.assertTrue(all(e["agent"] == "cuckcoding demo" for e in events))
-        self.assertIn("my_app.py", events[0]["content"])
+        self.assertEqual(events[0]["content"], 'print("Hello, World!")\n')
         final = open(files[0], encoding="utf-8").read()
-        self.assertIn("agent, with input from you", final)
-        self.assertNotIn("yuo", final)  # the typo is fixed on screen
-        self.assertLessEqual(len(final.splitlines()), 10)
-        self.assertIn(events[-1]["new"], final)
-        self.assertTrue(final.rstrip().endswith("go ask it for something."))
+        self.assertEqual(final, demo.FINAL)  # the agent wipes the file; only the two lines remain
+        self.assertEqual(len(final.splitlines()), 2)
+        self.assertNotIn("gentel", final)
+        self.assertEqual(events[-1]["new"], final)
+        self.assertTrue(final.rstrip().endswith("it'll let you think it was your idea."))
 
     def test_scripted_duration_12_to_18_seconds(self):
         import io
@@ -60,11 +60,11 @@ class DemoTests(Sandbox):
         try:
             d, ep = demo.prepare()
             self.assertTrue(os.path.exists(ep))
-            self.assertTrue(os.path.exists(os.path.join(d, "my_app.py")))
+            self.assertTrue(os.path.exists(os.path.join(d, "hello.py")))
             open(os.path.join(d, "foreign.txt"), "w").write("keep me")
             demo.cleanup(d)
             self.assertTrue(os.path.exists(os.path.join(d, "foreign.txt")))
-            self.assertFalse(os.path.exists(os.path.join(d, "my_app.py")))
+            self.assertFalse(os.path.exists(os.path.join(d, "hello.py")))
             os.remove(os.path.join(d, "foreign.txt"))
             demo.cleanup(d)
             self.assertFalse(os.path.exists(d))
@@ -125,7 +125,7 @@ class DemoTests(Sandbox):
                        env=env, timeout=120, capture_output=True)
         self.assertTrue(os.path.exists(dump))
         self.assertNotIn("ERROR", open(dbg).read())
-        # last processed event is the my_app.py closing comment
+        # last processed event is the hello.py closing comment
         with open(dump, encoding="utf-8", newline="") as f:  # newline="": a "\r" (^M) in the buffer must show up
             out = f.read()
         self.assertNotIn("\r", out)
