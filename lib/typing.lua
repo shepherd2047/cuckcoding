@@ -160,11 +160,16 @@ local function set_lines(lines)
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
 end
 
+-- CRLF files (Windows) would leave a "\r" (^M) at the end of every buffer line: work in LF
+local function lf(s)
+  return type(s) == "string" and (s:gsub("\r\n", "\n")) or s
+end
+
 local function read_file(p)
   local f = io.open(p, "rb")
   if not f then return nil end
   local d = f:read("*a"); f:close()
-  return d
+  return lf(d)
 end
 
 local function set_ft(path)
@@ -175,6 +180,7 @@ end
 
 local function idle_screen()
   showing_idle = true
+  shown_file = nil
   cur = { agent = "", file = "", tool = "" }
   vim.bo[buf].filetype = ""
   vim.bo[buf].syntax = "off"
@@ -193,8 +199,11 @@ local function idle_screen()
   winbar()
 end
 
+local shown_file = nil -- file whose text is on screen (so a later edit can build on it when disk no longer has the old text)
+
 local function show_text(text, path)
   showing_idle = false
+  shown_file = path
   vim.wo[win].number = true
   vim.wo[win].cursorline = true
   pcall(vim.api.nvim_buf_set_name, buf, path)
@@ -477,14 +486,14 @@ end
 local function do_write(ev)
   show_text("", ev.file)
   sleep(300)
-  local text = ev.content or ""
+  local text = lf(ev.content or "")
   type_text(text, 0, 0, cap_for(12))
   clear_cursor()
   dbg(string.format("done Write %s equal=%s", ev.file, tostring(buf_text() == text)))
 end
 
 local function do_edit(ev)
-  local old, new = ev.old or "", ev.new or ""
+  local old, new = lf(ev.old or ""), lf(ev.new or "")
   local disk = read_file(ev.file)
   if not disk then dbg("skip Edit (no file) " .. tostring(ev.file)); return end
   local before, pos, mode
@@ -494,6 +503,11 @@ local function do_edit(ev)
   elseif old ~= "" and find_plain(disk, old) then
     before, pos = disk, (find_plain(disk, old))
     mode = "ondisk-old"
+  elseif old ~= "" and shown_file == ev.file and find_plain(buf_text(), old) then
+    -- the file was rewritten later (demo ends by wiping it): build on what is on screen
+    before = buf_text()
+    pos = (find_plain(before, old))
+    mode = "onscreen-old"
   end
   if not before then
     show_text(disk, ev.file)
@@ -557,7 +571,7 @@ local main = coroutine.create(function()
       sleep(#queue > 10 and 150 or 600)
     else
       if DUMP and processed > 0 then -- test mode: write the buffer out and quit
-        local f = io.open(DUMP, "w")
+        local f = io.open(DUMP, "wb")
         if f then f:write(buf_text()); f:close() end
         vim.cmd("qa!")
       end

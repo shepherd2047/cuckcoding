@@ -15,14 +15,43 @@ class DemoTests(Sandbox):
         d = os.path.join(self.tmp, "dd")
         os.makedirs(d)
         events, files = demo.build(d)
-        self.assertGreaterEqual(len(events), 5)
+        self.assertEqual(len(events), 6)  # one Write + 5 edits
         self.assertTrue(all(e["agent"] == "cuckcoding demo" for e in events))
-        self.assertIn("This is a demo", events[0]["content"])
-        self.assertIn("lgtm", open(files[0], encoding="utf-8").read())
-        for e in events:
-            if e["tool"] == "Edit":
-                self.assertIn(e["new"], open(e["file"], encoding="utf-8").read())
-        self.assertTrue(open(files[0], encoding="utf-8").read().rstrip().endswith("watching it with you."))
+        self.assertEqual(events[0]["content"], 'print("Hello, World!")\n')
+        final = open(files[0], encoding="utf-8").read()
+        self.assertEqual(final, demo.FINAL)  # the agent wipes the file; only the two lines remain
+        self.assertEqual(len(final.splitlines()), 2)
+        self.assertNotIn("gentel", final)
+        self.assertEqual(events[-1]["new"], final)
+        self.assertTrue(final.rstrip().endswith("it'll let you think it was your idea."))
+
+    def test_scripted_duration_12_to_18_seconds(self):
+        import io
+        import time
+        from cuckcoding import plain
+        d = os.path.join(self.tmp, "dd")
+        os.makedirs(d)
+        events, _ = demo.build(d)
+        ep = os.path.join(d, "events.jsonl")
+        open(ep, "w", encoding="utf-8").write("".join(json.dumps(e) + "\n" for e in events))
+        clock = [1000.0]
+
+        def fake_sleep(s):
+            clock[0] += s
+        real = plain.time
+        plain.time = type("T", (), {"monotonic": staticmethod(lambda: clock[0]), "time": staticmethod(time.time),
+                                    "sleep": fake_sleep})
+        try:
+            import random
+            for seed in range(5):
+                clock[0] = 1000.0
+                plain.run(ep, replay="5", until_idle=True, speed=demo.SPEED, out=io.StringIO().write,
+                          size=lambda: (80, 24), sleep=fake_sleep, getkey=lambda: None, rng=random.Random(seed))
+                t = clock[0] - 1000.0
+                print("plain demo seconds", seed, round(t, 2))
+                self.assertTrue(12 <= t <= 18, t)
+        finally:
+            plain.time = real
 
     def test_prepare_cleanup_only_own_files(self):
         os.environ["TMPDIR"] = self.tmp
@@ -31,11 +60,11 @@ class DemoTests(Sandbox):
         try:
             d, ep = demo.prepare()
             self.assertTrue(os.path.exists(ep))
-            self.assertTrue(os.path.exists(os.path.join(d, "hello_human.py")))
+            self.assertTrue(os.path.exists(os.path.join(d, "hello.py")))
             open(os.path.join(d, "foreign.txt"), "w").write("keep me")
             demo.cleanup(d)
             self.assertTrue(os.path.exists(os.path.join(d, "foreign.txt")))
-            self.assertFalse(os.path.exists(os.path.join(d, "hello_human.py")))
+            self.assertFalse(os.path.exists(os.path.join(d, "hello.py")))
             os.remove(os.path.join(d, "foreign.txt"))
             demo.cleanup(d)
             self.assertFalse(os.path.exists(d))
@@ -47,10 +76,17 @@ class DemoTests(Sandbox):
 
     def test_marker_and_flags_with_fake_nvim(self):
         log = os.path.join(self.tmp, "nvim.log")
-        fake = os.path.join(self.tmp, "fakenvim")
-        open(fake, "w").write('#!/bin/sh\n[ "$1" = "--version" ] && { echo "NVIM v0.10.0"; exit 0; }\necho "banner=$CUCKCODING_BANNER dump=$CUCKCODING_DUMP replay=$CUCKCODING_REPLAY" >> "%s"\n'
-                              '[ -n "$CUCKCODING_DUMP" ] && echo x > "$CUCKCODING_DUMP"\nexit 0\n' % log)
-        os.chmod(fake, 0o755)
+        if os.name == "nt":  # Windows cannot run a #! script: same fake as a batch file
+            fake = os.path.join(self.tmp, "fakenvim.cmd")
+            with open(fake, "w") as f:
+                f.write('@echo off\nif "%%~1"=="--version" (echo NVIM v0.10.0& exit /b 0)\n'
+                        '>> "%s" echo banner=%%CUCKCODING_BANNER%% dump=%%CUCKCODING_DUMP%% replay=%%CUCKCODING_REPLAY%%\n'
+                        'if defined CUCKCODING_DUMP echo x> "%%CUCKCODING_DUMP%%"\nexit /b 0\n' % log)
+        else:
+            fake = os.path.join(self.tmp, "fakenvim")
+            open(fake, "w").write('#!/bin/sh\n[ "$1" = "--version" ] && { echo "NVIM v0.10.0"; exit 0; }\necho "banner=$CUCKCODING_BANNER dump=$CUCKCODING_DUMP replay=$CUCKCODING_REPLAY" >> "%s"\n'
+                                  '[ -n "$CUCKCODING_DUMP" ] && echo x > "$CUCKCODING_DUMP"\nexit 0\n' % log)
+            os.chmod(fake, 0o755)
         env = dict(os.environ, CUCKCODING_NVIM=fake, TMPDIR=self.tmp, CUCKCODING_HOME=self.data)
 
         def run(*a):
@@ -59,7 +95,7 @@ class DemoTests(Sandbox):
         run()
         lines = open(log).read().splitlines()
         self.assertEqual(len(lines), 2)  # demo phase + normal phase
-        self.assertIn("dump=/", lines[0])
+        self.assertIn("dump=" + self.tmp, lines[0])  # the demo's throwaway dir under TMPDIR
         self.assertIn("Demo over", lines[1])
         self.assertTrue(os.path.exists(os.path.join(self.data, "first_run_done")))
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "cuckcoding-demo")))
@@ -89,9 +125,12 @@ class DemoTests(Sandbox):
                        env=env, timeout=120, capture_output=True)
         self.assertTrue(os.path.exists(dump))
         self.assertNotIn("ERROR", open(dbg).read())
-        # last processed event is the hello_human.py closing comment
-        self.assertEqual(open(dump, encoding="utf-8").read().rstrip("\n"),
-                         open(files[0], encoding="utf-8").read().rstrip("\n"))
+        # last processed event is the hello.py closing comment
+        with open(dump, encoding="utf-8", newline="") as f:  # newline="": a "\r" (^M) in the buffer must show up
+            out = f.read()
+        self.assertNotIn("\r", out)
+        with open(files[0], encoding="utf-8") as f:
+            self.assertEqual(out.rstrip("\n"), f.read().rstrip("\n"))
 
 
 class OpenTests(Sandbox):
@@ -105,7 +144,8 @@ class OpenTests(Sandbox):
     def test_windows_commands(self):
         c = opener.build_commands("win32", r"C:\x\cuckcoding.cmd", which=lambda n: "wt.exe" if n == "wt" else None)
         self.assertEqual(c[0], ["wt", "new-tab", "cmd", "/k", r"C:\x\cuckcoding.cmd"])
-        self.assertEqual(c[1], ["cmd", "/c", "start", "cuckcoding", "cmd", "/k", r"C:\x\cuckcoding.cmd"])
+        self.assertEqual(c[1], ["cmd", "/c", "start", "cuckcoding viewer", "cmd", "/k", r"C:\x\cuckcoding.cmd"])
+        self.assertIn('start "cuckcoding viewer" cmd', subprocess.list2cmdline(c[1]))  # quoted = title, not program
         c = opener.build_commands("win32", "cuckcoding", which=lambda n: None)
         self.assertEqual(c[0][:3], ["cmd", "/c", "start"])
 

@@ -5,7 +5,7 @@ import subprocess
 import unittest
 from unittest import mock
 
-from helpers import Sandbox
+from helpers import Sandbox, SH
 
 from cuckcoding import gitwatch, common, viewer  # noqa: E402
 
@@ -31,7 +31,10 @@ class FileChangeTests(Sandbox):
 
     def shell_edit(self, name, text):
         # exactly what an agent's shell command does: no hook involved
-        subprocess.run(["sh", "-c", "printf '%s' \"$1\" > \"$2\"", "sh", text, os.path.join(self.repo, name)], check=True)
+        # the text goes through stdin: on Windows a big argument hits the command line limit (WinError 206)
+        # and Git Bash's sh re-parses quotes inside arguments (print('x') became a file named print(x))
+        subprocess.run([SH, "-c", 'cat > "$1"', "sh", os.path.join(self.repo, name)], input=text.encode("utf-8"),
+                       check=True)
 
     def adapter(self):
         a = gitwatch.GitAdapter(self.repo, events_path=self.ev, interval=0)

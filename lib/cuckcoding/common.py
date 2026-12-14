@@ -302,7 +302,7 @@ def enabled_adapters():
     if env:
         return [x for x in re.split(r"[,\s]+", env) if x]
     try:
-        with open(adapters_path()) as f:
+        with open(adapters_path(), encoding="utf-8") as f:
             return [x.strip() for x in f if x.strip()]
     except OSError:
         pass

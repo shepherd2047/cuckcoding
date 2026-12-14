@@ -6,8 +6,12 @@
 > **cuckcoding** gives you the best seat in the room: every keystroke, every file it gets its hands on without asking. The typos are fake. It's putting on a show for you.
 > For vibe coders who like to watch.
 
-> 你再也不手写代码了。agent 在你的电脑上、你的项目里替你写，而你坐在角落那把椅子上看着。
-> **cuckcoding** 给你留了房间里最好的位置：每一次敲键，每一个它没问你就上了手的文件。打错字是故意演出来的，演给你看。
+> 想不想来点视觉上的感官刺激？
+>
+> 看着 agent 一下一下、一笔一笔，把你想要的代码敲进你的项目里。你插不上手，也不用插手，坐在角落那把椅子上看着就行。
+>
+> 它在哪个文件里进进出出、每一下敲在哪，你都看得清清楚楚。打错字是故意演出来的，演给你看。
+>
 > 献给喜欢在一旁看着的 vibe coder。
 
 ![cuckcoding demo](assets/demo.gif)

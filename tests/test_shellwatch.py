@@ -4,7 +4,7 @@ import json
 import subprocess
 import unittest
 
-from helpers import Sandbox, LIB
+from helpers import Sandbox, LIB, SH, run_hook_command
 
 
 def git(cwd, *a):
@@ -30,7 +30,7 @@ class ShellHookTest(Sandbox):
         self.assertEqual(r.stdout + r.stderr, b"")
 
     def sh(self, script):
-        subprocess.run(["sh", "-c", script], cwd=self.proj, check=True)
+        subprocess.run([SH, "-c", script], cwd=self.proj, check=True)
 
     def run_cmd(self, script, **kw):
         self.n += 1
@@ -39,11 +39,11 @@ class ShellHookTest(Sandbox):
         self.sh(script)
         self.hook("PostToolUse", **kw)
 
-    def make_git(self):
+    def make_git(self, newline="\n"):
         git(self.proj, "init", "-q")
         git(self.proj, "config", "user.email", "t@t")
         git(self.proj, "config", "user.name", "t")
-        with open(os.path.join(self.proj, "a.txt"), "w") as f:
+        with open(os.path.join(self.proj, "a.txt"), "w", newline=newline) as f:
             f.write("one\ntwo\nthree\n")
         git(self.proj, "add", ".")
         git(self.proj, "commit", "-qm", "init")
@@ -84,6 +84,17 @@ class ShellHookTest(Sandbox):
         self.run_cmd("rm a.txt")
         self.assertEqual(self.events(), [])
 
+    def test_crlf_file_in_git(self):
+        # Windows: a CRLF working file; with core.autocrlf=true (Git for Windows' default) git keeps LF
+        self.make_git(newline="\r\n")
+        self.run_cmd("touch a.txt")
+        self.assertEqual(self.events(), [])  # only line endings differ from the index: not an edit
+        self.run_cmd("printf 'four\\r\\n' >> a.txt")
+        ev = self.events()
+        self.assertEqual(len(ev), 1, ev)
+        self.assertNotIn("one", ev[0]["old"] + ev[0]["new"])  # just the appended line, not the whole file
+        self.assertIn("four", ev[0]["new"])
+
     def test_non_git_dir(self):
         with open(os.path.join(self.proj, "n.txt"), "w") as f:
             f.write("alpha\nbeta\n")
@@ -113,7 +124,7 @@ class ShellHookTest(Sandbox):
         common.emit([{"ts": time.time(), "agent": "main", "tool": "Edit", "file": os.path.join(self.proj, "a.txt"),
                       "old": "three", "new": "three\nfour"}])
         self.hook("PostToolUse", tool_use_id="d1")
-        self.assertEqual(len(self.events()), 1)
+        self.assertEqual(len(self.events()), 1, self.events())
 
     def test_huge_dir_degrades_silently(self):
         from cuckcoding import shellwatch
@@ -138,7 +149,7 @@ class ShellHookTest(Sandbox):
         # registered command with the app dir gone
         from cuckcoding import settings
         c = settings.hook_command().replace("python3", sys.executable)
-        r = subprocess.run(c, shell=True, capture_output=True, input=b"{}", timeout=30)
+        r = run_hook_command(c, capture_output=True, input=b"{}", timeout=30)
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b"", b""))
 
     def test_cache_is_private_and_bounded(self):
