@@ -49,6 +49,8 @@ Doing it yourself:
 
 Put that window next to your agent's window and leave it open. To close it, click into it and press `q`.
 
+With agent-assisted installation in macOS Codex Desktop, the agent can open a fresh integrated zsh terminal and have it play the demo automatically. The temporary startup hook is removed before playback. See [the agent setup](AGENTS.md).
+
 ## Use
 
 ```sh

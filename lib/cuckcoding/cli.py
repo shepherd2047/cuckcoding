@@ -263,6 +263,11 @@ def cmd_doctor():
 def cmd_uninstall():
     print("cuckcoding: uninstalling")
     stop_watcher()
+    from . import codex_panel
+    try:
+        codex_panel.disarm()
+    except OSError as error:
+        print("  Codex demo hook: %s" % error)
     try:
         print("  claude hook: " + settings.uninstall())
     except Exception as e:
@@ -329,6 +334,11 @@ def main(argv):
         print("usage: cuckcoding [--replay N | open | demo | --no-demo | --plain | --mute | diff [--replay N] | clear | stop | doctor | uninstall | watch-git DIR | version]")
         return 0
     c, rest = argv[0], argv[1:]
+    if c in ("prepare-codex-panel-demo", "_launch-codex-panel-demo"):
+        from . import codex_panel
+        if c == "prepare-codex-panel-demo":
+            return codex_panel.prepare()
+        return codex_panel.launch(*rest)
     if c in ("diff",):
         from . import viewer
         return viewer.diff(rest)
