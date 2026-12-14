@@ -66,7 +66,7 @@ def nvim_version():
     if not exe:
         return None
     try:
-        out = subprocess.run([exe, "--version"], capture_output=True, timeout=10).stdout.decode()
+        out = subprocess.run([exe, "--version"], capture_output=True, timeout=10).stdout.decode("utf-8", "replace")
         m = re.search(r"NVIM v(\d+)\.(\d+)", out)
         return (int(m.group(1)), int(m.group(2))) if m else None
     except Exception:
@@ -105,7 +105,7 @@ def stop_everything(everything=False):
     if not common.IS_WIN:  # never kill our own ancestors (the shell that typed the command, a test runner)
         try:
             out = subprocess.run(["ps", "-u", str(os.getuid()), "-o", "pid=,ppid="], capture_output=True,
-                                 timeout=30).stdout.decode().split()
+                                 timeout=30).stdout.decode("utf-8", "replace").split()
             par = dict(zip(map(int, out[0::2]), map(int, out[1::2])))
             p = os.getpid()
             while p in par and p > 1:
@@ -118,7 +118,7 @@ def stop_everything(everything=False):
                and not cmd.lstrip().startswith(("ps ", "grep "))]
     wp = None
     try:
-        with open(common.pid_path()) as f:
+        with open(common.pid_path(), encoding="utf-8") as f:
             wp = int(f.read().strip())
     except Exception:
         pass
@@ -230,7 +230,7 @@ def cmd_doctor():
             if r.returncode == 0 and not r.stderr.strip():
                 ok("nvim typing UI loads")
             else:
-                fail("nvim typing UI failed: %s" % r.stderr.decode()[:200])
+                fail("nvim typing UI failed: %s" % r.stderr.decode("utf-8", "replace")[:200])
     except subprocess.TimeoutExpired:
         fail("a smoke test timed out")
     finally:
@@ -260,6 +260,13 @@ def cmd_doctor():
     return 1 if bad[0] else 0
 
 
+def _after_exit(command):
+    """Windows: run a cmd command ~2 s after we exit (detached, no window)."""
+    subprocess.Popen('cmd /c ping -n 3 127.0.0.1 >nul & ' + command, shell=True,
+                     creationflags=0x08000000 | 0x00000008, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def cmd_uninstall():
     print("cuckcoding: uninstalling")
     stop_watcher()
@@ -270,9 +277,15 @@ def cmd_uninstall():
     if common.IS_WIN:
         print("  user PATH: " + user_path(remove=bin_dir()))
     link = os.path.join(bin_dir(), "cuckcoding.cmd" if common.IS_WIN else "cuckcoding")
+    later = None  # Windows: the .cmd shim that is probably running us; cmd.exe reads it again after we exit,
+    # so deleting it now makes `cuckcoding uninstall` fail with "The system cannot find the path specified."
     try:
-        if os.path.islink(link) and common.data_dir() in os.path.realpath(link) or \
-                (os.path.isfile(link) and common.data_dir() in open(link).read()):
+        if common.IS_WIN:
+            if os.path.isfile(link) and (common._under(os.path.abspath(link), os.path.abspath(common.data_dir()))
+                                         or "cc.py" in open(link, encoding="utf-8", errors="replace").read()):
+                later = os.path.abspath(link)
+        elif os.path.islink(link) and common.data_dir() in os.path.realpath(link) or \
+                (os.path.isfile(link) and common.data_dir() in open(link, encoding="utf-8", errors="replace").read()):
             os.remove(link)
             print("  removed " + link)
     except Exception:
@@ -289,14 +302,30 @@ def cmd_uninstall():
     if os.path.isdir(d) and not common.safe_to_remove(d):
         print("  not removing %s: it has no cuckcoding marker and is not named .cuckcoding. Delete it yourself if intended." % d)
     elif os.path.isdir(d):
-        shutil.rmtree(d, ignore_errors=True)
-        if os.path.isdir(d) and common.IS_WIN:  # shim still open by the calling cmd.exe: finish after we exit
-            subprocess.Popen('cmd /c ping -n 3 127.0.0.1 >nul & rmdir /s /q "%s"' % d, shell=True,
-                             creationflags=0x08000000 | 0x00000008, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        keep = later and common._under(later, os.path.abspath(d))
+        if keep:  # everything but the shim's folder now; the rest after we exit
+            for name in os.listdir(d):
+                p = os.path.join(d, name)
+                if os.path.normcase(later) == os.path.normcase(os.path.abspath(p)) or common._under(later, os.path.abspath(p)):
+                    continue
+                if os.path.isdir(p) and not os.path.islink(p):
+                    shutil.rmtree(p, ignore_errors=True)
+                else:
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+        else:
+            shutil.rmtree(d, ignore_errors=True)
+        if os.path.isdir(d) and common.IS_WIN:  # shim still used by the calling cmd.exe: finish after we exit
+            _after_exit('rmdir /s /q "%s"' % d)
             print("  removing %s in a moment" % d)
+            later = None if keep else later
         else:
             print("  removed " + d)
+    if later:
+        _after_exit('del /f /q "%s"' % later)
+        print("  removing %s in a moment" % later)
     print("done. Nothing of cuckcoding is left.")
     return 0
 

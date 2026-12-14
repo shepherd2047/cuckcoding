@@ -45,7 +45,12 @@ else:
 
   Write-Host "== hook via the registered command"
   $cmd = (Get-Content "$T\.claude\settings.json" -Raw | ConvertFrom-Json).hooks.PostToolUse | ForEach-Object { $_.hooks } | Where-Object { $_.command -like '*cuckcoding*' } | ForEach-Object { $_.command }
-  '{"tool_name":"Write","cwd":"C:/p","tool_input":{"file_path":"C:/p/a.py","content":"print(1)\n"}}' | cmd /c $cmd
+  # Claude Code runs hook commands through Git Bash (not cmd.exe, and not WSL's System32\bash.exe)
+  $g = Split-Path -Parent (Split-Path -Parent (Get-Command git).Source)  # ...\Git (from cmd\git.exe) or ...\Git\mingw64
+  $gitBash = @("$g\bin\bash.exe", "$g\..\bin\bash.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+  $env:CC_HOOK_CMD = $cmd  # via env: Windows PowerShell 5.1 mangles embedded quotes in native arguments
+  '{"tool_name":"Write","cwd":"C:/p","tool_input":{"file_path":"C:/p/a.py","content":"print(1)\n"}}' | & $gitBash -c 'eval $CC_HOOK_CMD'
+  Remove-Item Env:CC_HOOK_CMD
   Check 'hook exit 0' ($LASTEXITCODE -eq 0)
   Check 'hook wrote event' ((Get-Content "$T\.cuckcoding\events.jsonl" -Raw) -match '"tool": "Write"')
 
@@ -80,6 +85,7 @@ finally:
 
   Write-Host "== uninstall"
   & "$T\.cuckcoding\bin\cuckcoding.cmd" uninstall
+  Check 'uninstall exit 0 (shim not deleted under the running cmd.exe)' ($LASTEXITCODE -eq 0)
   Start-Sleep -Seconds 6
   & py -3 "$T\chk.py" $T restored; Check 'settings restored' ($LASTEXITCODE -eq 0)
   Check 'data dir gone' (-not (Test-Path "$T\.cuckcoding"))

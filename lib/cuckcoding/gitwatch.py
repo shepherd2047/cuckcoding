@@ -65,6 +65,18 @@ def read_text(path, root=None):
         return None
 
 
+def match_eol(stored, disk):
+    """Git stores text with LF but checks it out with CRLF under core.autocrlf (the Windows default), so a
+    version read from git can differ from the untouched file only in line endings. Give `stored` the line
+    endings of `disk` so only real changes show."""
+    if stored and disk:
+        if "\r\n" in disk and "\r\n" not in stored:
+            return stored.replace("\n", "\r\n")
+        if "\r\n" not in disk and "\r\n" in stored:
+            return stored.replace("\r\n", "\n")
+    return stored
+
+
 def head_text(root, rel):
     try:
         b = _git(root, "show", "HEAD:" + rel)
@@ -135,7 +147,7 @@ class GitWatcher(object):
                 self.snap[rel] = cur
                 continue
             else:
-                prev = "" if dirty.get(rel) else head_text(self.root, rel)
+                prev = "" if dirty.get(rel) else match_eol(head_text(self.root, rel), cur)
                 if prev is None:  # HEAD version too big to diff
                     continue
                 if dirty.get(rel):  # untracked new file -> a Write
@@ -157,19 +169,24 @@ HOLD = 2.0     # seconds to wait for a hook/transcript event of the same change 
 RECENT = 10.0  # an event this recent for the same file/text counts as "already emitted"
 
 
+def _lf(s):
+    return (s or "").replace("\r\n", "\n")
+
+
 def covered(rec, events):
-    """True if one of `events` (same file) already describes this synthetic record."""
+    """True if one of `events` (same file) already describes this synthetic record.
+    Line endings are ignored: tools report LF text even for CRLF files (Windows), the disk diff has CRLF."""
     for ev in events:
         if ev.get("file") != rec["file"]:
             continue
         if ev.get("tool") == "Write":
-            c = ev.get("content") or ""
-            if rec["tool"] == "Write" and c == rec.get("content"):
+            c = _lf(ev.get("content"))
+            if rec["tool"] == "Write" and c == _lf(rec.get("content")):
                 return True
-            if rec["tool"] == "Edit" and (rec.get("new") or "") in c:
+            if rec["tool"] == "Edit" and _lf(rec.get("new")) in c:
                 return True
         elif ev.get("tool") == "Edit" and rec["tool"] == "Edit":
-            n, rn = (ev.get("new") or "").strip(), (rec.get("new") or "").strip()
+            n, rn = _lf(ev.get("new")).strip(), _lf(rec.get("new")).strip()
             if (n and n in rn) or (rn and rn in n):
                 return True
     return False

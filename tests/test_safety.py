@@ -5,7 +5,7 @@ import stat
 import subprocess
 import unittest
 
-from helpers import Sandbox, ROOT
+from helpers import Sandbox, ROOT, SH, run_hook_command, symlink_or_skip
 
 
 class SafetyBase(Sandbox):
@@ -30,8 +30,7 @@ class SettingsSafety(SafetyBase):
         c = settings.hook_command()
         self.assertTrue(c.endswith('2>/dev/null || true'), c)
         # app dir gone: the registered command still exits 0 and prints nothing
-        r = subprocess.run(c.replace("python3", sys.executable), shell=True, capture_output=True,
-                           input=b"{}", timeout=30)
+        r = run_hook_command(c.replace("python3", sys.executable), capture_output=True, input=b"{}", timeout=30)
         self.assertEqual(r.returncode, 0)
         self.assertEqual(r.stdout + r.stderr, b"")
 
@@ -110,7 +109,7 @@ class SettingsSafety(SafetyBase):
         with open(real, "w") as f:
             f.write('{"theme": "dark"}\n')
         os.chmod(real, 0o640)
-        os.symlink(real, self.sf)
+        symlink_or_skip(self, real, self.sf)
         settings.install()
         self.assertTrue(os.path.islink(self.sf))
         self.assertTrue(settings._find(json.load(open(real))))
@@ -193,7 +192,7 @@ class RemovalGuards(SafetyBase):
         os.makedirs(precious)
         open(os.path.join(precious, "keep.txt"), "w").write("x")
         env = dict(os.environ, CUCKCODING_APP=precious, CUCKCODING_SRC=ROOT, CUCKCODING_BIN_DIR=os.path.join(self.home, "b"))
-        r = subprocess.run(["sh", os.path.join(ROOT, "install.sh"), "--yes", "--no-deps"], env=env,
+        r = subprocess.run([SH, os.path.join(ROOT, "install.sh"), "--yes", "--no-deps"], env=env,
                            capture_output=True, timeout=120)
         self.assertNotEqual(r.returncode, 0)
         self.assertTrue(os.path.exists(os.path.join(precious, "keep.txt")))
@@ -204,13 +203,13 @@ class RemovalGuards(SafetyBase):
                    CUCKCODING_BIN_DIR=os.path.join(self.home, "b"))
         with open(os.path.join(ROOT, "install.sh"), "rb") as f:
             script = f.read()
-        r = subprocess.run(["sh", "-s", "--", "--no-deps"], input=script, cwd=ROOT, env=env,
+        r = subprocess.run([SH, "-s", "--", "--no-deps"], input=script, cwd=ROOT, env=env,
                            capture_output=True, timeout=60)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn(b"downloading", r.stdout)
         self.assertFalse(os.path.exists(os.path.join(self.home, ".cuckcoding", "app")))
         # truncated download: never reaches main, installs nothing
-        r = subprocess.run(["sh", "-s", "--", "--no-deps"], input=script[:len(script) // 2], cwd=ROOT, env=env,
+        r = subprocess.run([SH, "-s", "--", "--no-deps"], input=script[:len(script) // 2], cwd=ROOT, env=env,
                            capture_output=True, timeout=60)
         self.assertFalse(os.path.exists(os.path.join(self.home, ".cuckcoding", "app")))
         self.assertNotEqual(r.returncode, 0)
@@ -220,7 +219,7 @@ class RemovalGuards(SafetyBase):
         os.makedirs(b)
         open(os.path.join(b, "cuckcoding"), "w").write("#!/bin/sh\necho other tool\n")
         env = dict(os.environ, CUCKCODING_SRC=ROOT, CUCKCODING_BIN_DIR=b)
-        r = subprocess.run(["sh", os.path.join(ROOT, "install.sh"), "--yes", "--no-deps"], env=env,
+        r = subprocess.run([SH, os.path.join(ROOT, "install.sh"), "--yes", "--no-deps"], env=env,
                            capture_output=True, timeout=120)
         self.assertIn(b"other tool", open(os.path.join(b, "cuckcoding"), "rb").read())
         self.assertIn(b"already exists", r.stdout)
@@ -247,12 +246,12 @@ class WatchBounds(Sandbox):
         link = os.path.join(self.home, "ln.txt")
         small = os.path.join(self.home, "small.txt")
         open(small, "w").write("hi")
-        os.symlink(small, link)
-        self.assertIsNone(gitwatch.read_text(link))
         a = "".join("line %d\n" % i for i in range(4000))
         b = "".join("other %d\n" % i for i in range(4000))
         recs = gitwatch.diff_recs(a, b, "/p/f", 1.0, "/p")
         self.assertEqual(len(recs), 1)
+        symlink_or_skip(self, small, link)  # last: may skip on Windows
+        self.assertIsNone(gitwatch.read_text(link))
 
 
 if __name__ == "__main__":

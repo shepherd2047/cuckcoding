@@ -16,7 +16,7 @@ import hashlib
 import subprocess
 
 from . import common
-from .gitwatch import IGNORE_DIRS, MAXSIZE, diff_recs, covered, ignored
+from .gitwatch import IGNORE_DIRS, MAXSIZE, diff_recs, covered, ignored, match_eol
 
 MAX_FILES = 5000          # more candidate files than this: do not walk (git: only dirty files are tracked)
 MAX_ENTRIES = 20000       # directory entries visited by the non-git walk before giving up
@@ -295,11 +295,11 @@ def post(d):
                 recs.append({"ts": ts, "agent": agent, "tool": "Write", "file": path, "content": after,
                              "cwd": root, "source": "claude-hook-bash"})
                 continue
-            old = _index_text(root, rel)
+            old = match_eol(_index_text(root, rel), after)
         elif p[2] in (NOT_TEXT, SENSITIVE):
             continue
-        elif p[2] is None:
-            old = _index_text(root, rel) if git else None
+        elif p[2] is None:  # clean in git at PreToolUse: the index has it (LF; the file may be CRLF)
+            old = match_eol(_index_text(root, rel), after) if git else None
         else:
             try:
                 with open(_blob(p[2]), "rb") as f:
