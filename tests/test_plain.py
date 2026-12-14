@@ -46,7 +46,7 @@ class PlainViewerTests(Sandbox):
             for line in fr.split("\r\n"):
                 vis = plain.strip_ansi(line).replace("\x1b[H", "")
                 self.assertLessEqual(sum(plain.cwidth(c) for c in vis), 60, repr(vis))
-                if "hello_human.py" in vis and "cuckcoding demo" in vis or "hello_human.py" in vis and "…" in vis:
+                if "my_app.py" in vis and "cuckcoding demo" in vis or "my_app.py" in vis and "…" in vis:
                     seen_header = True
         self.assertTrue(seen_header)
         self.assertLessEqual(len(frames[-1].split("\r\n")), 20)

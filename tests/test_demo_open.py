@@ -15,17 +15,17 @@ class DemoTests(Sandbox):
         d = os.path.join(self.tmp, "dd")
         os.makedirs(d)
         events, files = demo.build(d)
-        self.assertTrue(2 <= len(events) <= 4)  # one Write + 2-3 edits
+        self.assertEqual(len(events), 7)  # one Write + 6 edits
         self.assertTrue(all(e["agent"] == "cuckcoding demo" for e in events))
-        self.assertIn("your agent does to your code", events[0]["content"])
+        self.assertIn("my_app.py", events[0]["content"])
         final = open(files[0], encoding="utf-8").read()
-        self.assertIn("ship_it = True", final)
-        self.assertNotIn("Ture", final)  # the typo is fixed on screen
+        self.assertIn("agent, with input from you", final)
+        self.assertNotIn("yuo", final)  # the typo is fixed on screen
         self.assertLessEqual(len(final.splitlines()), 10)
         self.assertIn(events[-1]["new"], final)
-        self.assertTrue(final.rstrip().endswith("I'll watch."))
+        self.assertTrue(final.rstrip().endswith("go ask it for something."))
 
-    def test_scripted_duration_within_ten_seconds(self):
+    def test_scripted_duration_12_to_18_seconds(self):
         import io
         import time
         from cuckcoding import plain
@@ -42,15 +42,16 @@ class DemoTests(Sandbox):
         plain.time = type("T", (), {"monotonic": staticmethod(lambda: clock[0]), "time": staticmethod(time.time),
                                     "sleep": fake_sleep})
         try:
+            import random
             for seed in range(5):
-                import random
                 clock[0] = 1000.0
                 plain.run(ep, replay="5", until_idle=True, speed=demo.SPEED, out=io.StringIO().write,
                           size=lambda: (80, 24), sleep=fake_sleep, getkey=lambda: None, rng=random.Random(seed))
-                self.assertLessEqual(clock[0] - 1000.0, demo.MAX_SECONDS)
+                t = clock[0] - 1000.0
+                print("plain demo seconds", seed, round(t, 2))
+                self.assertTrue(12 <= t <= 18, t)
         finally:
             plain.time = real
-        self.assertLessEqual(demo.MAX_SECONDS, 10)
 
     def test_prepare_cleanup_only_own_files(self):
         os.environ["TMPDIR"] = self.tmp
@@ -59,11 +60,11 @@ class DemoTests(Sandbox):
         try:
             d, ep = demo.prepare()
             self.assertTrue(os.path.exists(ep))
-            self.assertTrue(os.path.exists(os.path.join(d, "hello_human.py")))
+            self.assertTrue(os.path.exists(os.path.join(d, "my_app.py")))
             open(os.path.join(d, "foreign.txt"), "w").write("keep me")
             demo.cleanup(d)
             self.assertTrue(os.path.exists(os.path.join(d, "foreign.txt")))
-            self.assertFalse(os.path.exists(os.path.join(d, "hello_human.py")))
+            self.assertFalse(os.path.exists(os.path.join(d, "my_app.py")))
             os.remove(os.path.join(d, "foreign.txt"))
             demo.cleanup(d)
             self.assertFalse(os.path.exists(d))
@@ -117,7 +118,7 @@ class DemoTests(Sandbox):
                        env=env, timeout=120, capture_output=True)
         self.assertTrue(os.path.exists(dump))
         self.assertNotIn("ERROR", open(dbg).read())
-        # last processed event is the hello_human.py closing comment
+        # last processed event is the my_app.py closing comment
         self.assertEqual(open(dump, encoding="utf-8").read().rstrip("\n"),
                          open(files[0], encoding="utf-8").read().rstrip("\n"))
 

@@ -103,7 +103,8 @@ def play_demo(exe, env):
     d, ep = demo.prepare()
     dump = os.path.join(d, "dump.txt")
     try:
-        denv = dict(env, CUCKCODING_EVENTS=ep, CUCKCODING_REPLAY="5", CUCKCODING_DUMP=dump)
+        denv = dict(env, CUCKCODING_EVENTS=ep, CUCKCODING_REPLAY="5", CUCKCODING_DUMP=dump,
+                    CUCKCODING_SPEED=demo.env_speed())
         denv.pop("CUCKCODING_BANNER", None)
         subprocess.call([exe, "-n", "-u", os.path.join(LIB, "typing.lua")], env=denv)
         return os.path.exists(dump)
