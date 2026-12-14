@@ -18,7 +18,7 @@ HELLO_WRITE = 'print("Hello, World!")\n'
 
 L1 = "# aww, your first program? I'll be gentle."
 FINAL = ("# don't worry, I'll take credit for both of us.\n"
-         "# now tell your agent what to build. it's waiting.")
+         "# go tell your agent what to build. it'll let you think it was your idea.")
 
 # (file key, tool, old, new). Edits are applied in order to compute the final on-disk state.
 EDITS = [

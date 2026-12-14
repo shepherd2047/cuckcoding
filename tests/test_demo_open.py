@@ -23,7 +23,7 @@ class DemoTests(Sandbox):
         self.assertNotIn("gentel", final)  # the typo is fixed on screen
         self.assertLessEqual(len(final.splitlines()), 10)
         self.assertIn(events[-1]["new"], final)
-        self.assertTrue(final.rstrip().endswith("it's waiting."))
+        self.assertTrue(final.rstrip().endswith("it'll let you think it was your idea."))
 
     def test_scripted_duration_12_to_18_seconds(self):
         import io
