@@ -15,14 +15,42 @@ class DemoTests(Sandbox):
         d = os.path.join(self.tmp, "dd")
         os.makedirs(d)
         events, files = demo.build(d)
-        self.assertGreaterEqual(len(events), 5)
+        self.assertTrue(2 <= len(events) <= 4)  # one Write + 2-3 edits
         self.assertTrue(all(e["agent"] == "cuckcoding demo" for e in events))
-        self.assertIn("This is a demo", events[0]["content"])
-        self.assertIn("lgtm", open(files[0], encoding="utf-8").read())
-        for e in events:
-            if e["tool"] == "Edit":
-                self.assertIn(e["new"], open(e["file"], encoding="utf-8").read())
-        self.assertTrue(open(files[0], encoding="utf-8").read().rstrip().endswith("watching it with you."))
+        self.assertIn("your agent does to your code", events[0]["content"])
+        final = open(files[0], encoding="utf-8").read()
+        self.assertIn("ship_it = True", final)
+        self.assertNotIn("Ture", final)  # the typo is fixed on screen
+        self.assertLessEqual(len(final.splitlines()), 10)
+        self.assertIn(events[-1]["new"], final)
+        self.assertTrue(final.rstrip().endswith("I'll watch."))
+
+    def test_scripted_duration_within_ten_seconds(self):
+        import io
+        import time
+        from cuckcoding import plain
+        d = os.path.join(self.tmp, "dd")
+        os.makedirs(d)
+        events, _ = demo.build(d)
+        ep = os.path.join(d, "events.jsonl")
+        open(ep, "w", encoding="utf-8").write("".join(json.dumps(e) + "\n" for e in events))
+        clock = [1000.0]
+
+        def fake_sleep(s):
+            clock[0] += s
+        real = plain.time
+        plain.time = type("T", (), {"monotonic": staticmethod(lambda: clock[0]), "time": staticmethod(time.time),
+                                    "sleep": fake_sleep})
+        try:
+            for seed in range(5):
+                import random
+                clock[0] = 1000.0
+                plain.run(ep, replay="5", until_idle=True, speed=demo.SPEED, out=io.StringIO().write,
+                          size=lambda: (80, 24), sleep=fake_sleep, getkey=lambda: None, rng=random.Random(seed))
+                self.assertLessEqual(clock[0] - 1000.0, demo.MAX_SECONDS)
+        finally:
+            plain.time = real
+        self.assertLessEqual(demo.MAX_SECONDS, 10)
 
     def test_prepare_cleanup_only_own_files(self):
         os.environ["TMPDIR"] = self.tmp
