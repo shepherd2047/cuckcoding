@@ -1,21 +1,19 @@
-# Re-record: replace REPO with this repo path, then `vhs assets/demo.tape`.
-# Uses the built-in `cuckcoding demo` in a throwaway HOME so no personal paths show up.
-Output assets/demo.gif
+# Right half of the README GIF (the side panel). Run via assets/make_gif.sh, which sets REPO and the output path.
+Output "assets/right.mp4"
 Set Shell "bash"
 Set FontSize 16
-Set Width 1200
-Set Height 640
+Set Width 660
+Set Height 650
 Set Padding 12
 Set Theme "Catppuccin Mocha"
 Set Framerate 12
-Set TypingSpeed 40ms
 
 Hide
-Type "mkdir -p /tmp/cuckdemo/home && export HOME=/tmp/cuckdemo/home TMPDIR=/tmp/cuckdemo PS1='$ ' CUCKCODING_HOME=/tmp/cuckdemo/home/.cuckcoding && rm -rf $CUCKCODING_HOME && cd ~ && export PATH=$PATH:REPO/bin && clear"
+Type "export CUCKCODING_NO_SOUND=1 HOME=$(mktemp -d) PS1='$ ' && cd REPO && clear"
 Enter
 Show
 
-Type "cuckcoding demo"
-Sleep 600ms
+Type "python3 -I lib/cc.py demo"
+Sleep 800ms
 Enter
-Sleep 29s
+Sleep 21500ms

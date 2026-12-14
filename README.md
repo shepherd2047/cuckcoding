@@ -14,7 +14,7 @@
 >
 > 献给喜欢在一旁看着的 vibe coder。
 
-![cuckcoding demo](assets/demo.gif)
+![Chatting with your agent on the left; the side panel on the right shows it typing the code live](assets/demo.gif)
 
 ## Install
 
