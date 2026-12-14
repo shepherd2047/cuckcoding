@@ -9,7 +9,9 @@ import tempfile
 
 from . import common
 
-MATCHER = "Edit|Write|MultiEdit|NotebookEdit"
+MATCHER = "Edit|Write|MultiEdit|NotebookEdit|Bash"
+PRE_MATCHER = "Bash"
+EVENTS = (("PostToolUse", MATCHER), ("PreToolUse", PRE_MATCHER))
 BACKUP_SUFFIX = ".bak-cuckcoding"
 RETRIES = 6
 
@@ -214,16 +216,16 @@ def _modify(path, fn):
 
 
 # ---- tolerant traversal -----------------------------------------------------
-def _post_list(data):
+def _post_list(data, event="PostToolUse"):
     hooks = data.get("hooks")
     if not isinstance(hooks, dict):
         return []
-    post = hooks.get("PostToolUse")
+    post = hooks.get(event)
     return post if isinstance(post, list) else []
 
 
-def _entries(data):
-    for grp in _post_list(data):
+def _entries(data, event="PostToolUse"):
+    for grp in _post_list(data, event):
         if isinstance(grp, dict) and isinstance(grp.get("hooks"), list):
             for h in grp["hooks"]:
                 if isinstance(h, dict):
@@ -263,35 +265,49 @@ def install():
         if "hooks" in data and hooks is not None and not isinstance(hooks, dict):
             raise ValueError("%s: \"hooks\" is not an object; not touching it" % path)
         if isinstance(hooks, dict):
-            post = hooks.get("PostToolUse")
-            if "PostToolUse" in hooks and post is not None and not isinstance(post, list):
-                raise ValueError("%s: \"hooks.PostToolUse\" is not a list; not touching it" % path)
-        mine = [h for _g, h in _entries(data) if is_ours(h.get("command")) or is_stale(h.get("command"))]
-        if mine:
-            changed = False
-            for h in mine:
-                if h.get("command") != cmd:
-                    h["command"] = cmd
-                    changed = True
-            return ("updated", "write") if changed else ("already", "none")
+            for ev, _m in EVENTS:
+                lst = hooks.get(ev)
+                if ev in hooks and lst is not None and not isinstance(lst, list):
+                    raise ValueError("%s: \"hooks.%s\" is not a list; not touching it" % (path, ev))
+        info.clear()
         info["created_file"] = not existed
         info["created_hooks"] = not isinstance(hooks, dict)
-        if not isinstance(hooks, dict):
-            hooks = data["hooks"] = {}
-        post = hooks.get("PostToolUse")
-        info["created_posttooluse"] = not isinstance(post, list)
-        if not isinstance(post, list):
-            post = hooks["PostToolUse"] = []
-        post.append({"matcher": MATCHER, "hooks": [{"type": "command", "command": cmd, "timeout": 5}]})
-        return "added", "write"
+        existing = changed = False
+        for ev, matcher in EVENTS:
+            mine = [(g, h) for g, h in _entries(data, ev)
+                    if is_ours(h.get("command")) or is_stale(h.get("command"))]
+            if mine:
+                existing = True
+                for g, h in mine:
+                    if h.get("command") != cmd:
+                        h["command"] = cmd
+                        changed = True
+                    if g.get("matcher") != matcher and all(
+                            isinstance(x, dict) and (is_ours(x.get("command")) or is_stale(x.get("command")))
+                            for x in g["hooks"]):
+                        g["matcher"] = matcher
+                        changed = True
+                continue
+            if not isinstance(data.get("hooks"), dict):
+                data["hooks"] = {}
+            lst = data["hooks"].get(ev)
+            info["created_" + ev.lower()] = not isinstance(lst, list)
+            if not isinstance(lst, list):
+                lst = data["hooks"][ev] = []
+            lst.append({"matcher": matcher, "hooks": [{"type": "command", "command": cmd, "timeout": 5}]})
+            changed = True
+        if not changed:
+            return "already", "none"
+        return ("updated" if existing else "added"), "write"
 
     status = _modify(path, fn)
     if status in ("added", "updated"):
         m = _manifest()
         old = m.get("settings") if isinstance(m.get("settings"), dict) else {}
         if status == "added":
-            old = {"file": path, "created_file": info["created_file"], "created_hooks": info["created_hooks"],
-                   "created_posttooluse": info["created_posttooluse"]}
+            old = dict(info, file=path)
+        else:  # an older install gaining the PreToolUse entry: remember only what we created now
+            old.update((k, v) for k, v in info.items() if k.startswith("created_") and k.endswith("tooluse"))
         old["command"] = cmd
         m["settings"] = old
         _save_manifest(m)
@@ -310,18 +326,22 @@ def uninstall():
         return is_ours(c) or (bool(mcmd) and c == mcmd)
 
     def fn(data, existed):
-        if not existed or not any(mine(h.get("command")) for _g, h in _entries(data)):
+        if not existed or not any(mine(h.get("command")) for ev, _m in EVENTS for _g, h in _entries(data, ev)):
             return "absent", "none"
-        post = data["hooks"]["PostToolUse"]
-        for grp in list(post):
-            if not (isinstance(grp, dict) and isinstance(grp.get("hooks"), list)):
+        for ev, _m in EVENTS:
+            post = _post_list(data, ev)
+            if not post:
                 continue
-            grp["hooks"] = [h for h in grp["hooks"] if not (isinstance(h, dict) and mine(h.get("command")))]
-            if not grp["hooks"] and set(grp) <= {"matcher", "hooks"}:
-                post.remove(grp)
-        if not post and info.get("created_posttooluse", True):
-            del data["hooks"]["PostToolUse"]
-        if not data["hooks"] and info.get("created_hooks", True):
+            for grp in list(post):
+                if not (isinstance(grp, dict) and isinstance(grp.get("hooks"), list)):
+                    continue
+                before = len(grp["hooks"])
+                grp["hooks"] = [h for h in grp["hooks"] if not (isinstance(h, dict) and mine(h.get("command")))]
+                if len(grp["hooks"]) != before and not grp["hooks"] and set(grp) <= {"matcher", "hooks"}:
+                    post.remove(grp)
+            if not post and info.get("created_" + ev.lower(), True):
+                del data["hooks"][ev]
+        if isinstance(data.get("hooks"), dict) and not data["hooks"] and info.get("created_hooks", True):
             del data["hooks"]
         if info.get("created_file") and not data:
             return "removed", "delete"

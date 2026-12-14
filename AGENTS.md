@@ -16,7 +16,7 @@ cuckcoding lets the human watch your edits replayed as typing in Neovim. Install
    3. **Neither exists:** run `cuckcoding open` (opens a new terminal window). If it fails (it prints the steps), give the click-by-click steps below.
    Then tell the user, in plain non-technical words and in the user's language: "A black window (the Terminal panel) just opened. First it plays a short demo by itself, so you can see what this is. That's where you'll watch me type. Put it next to this window. Leave it open. When I change code, you'll see it being typed there. To close it, click into it and press q." Say this again whenever the user asks "where do I see it".
    Click-by-click fallback: macOS: press Command+Space, type Terminal, press Return, type `cuckcoding`, press Return. Windows: press the Windows key, type Terminal (or PowerShell), press Enter, type `cuckcoding`, press Enter; if Windows says it is not found, close that window and open a new one. Linux: press Ctrl+Alt+T, type `cuckcoding`, press Enter.
-   Claude Code may need a restart to pick up the new hook. For other agents, run `cuckcoding watch-git <project dir>` in the background.
+   Claude Code may need a restart to pick up the new hooks (they also catch changes made by Bash commands). For agents without hooks (e.g. Codex shell edits like `sed -i`), run `cuckcoding watch-git <project dir>` in the background; it is not started automatically.
 
 ## Windows (PowerShell)
 
@@ -37,4 +37,4 @@ cuckcoding lets the human watch your edits replayed as typing in Neovim. Install
 
 ## Repo map
 
-`bin/cuckcoding` CLI (`open`, `demo`, `--no-demo`, `--plain`), `lib/cuckcoding/plain.py` Python viewer (no Neovim), `lib/typing.lua` Neovim UI, `lib/hook.py` Claude hook, `install.ps1` Windows installer, `lib/cuckcoding/` adapters (python stdlib), `tests/run.sh` tests.
+`bin/cuckcoding` CLI (`open`, `demo`, `--no-demo`, `--plain`), `lib/cuckcoding/plain.py` Python viewer (no Neovim), `lib/typing.lua` Neovim UI, `lib/hook.py` Claude hook (`shellwatch.py`: Bash pre/post snapshots), `install.ps1` Windows installer, `lib/cuckcoding/` adapters (python stdlib), `tests/run.sh` tests.

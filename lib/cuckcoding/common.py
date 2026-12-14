@@ -207,13 +207,14 @@ HIDDEN = "(content hidden: sensitive file)"
 _SENSITIVE = ("*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", "credentials*", "secrets*")
 
 
+_SENSITIVE_RE = re.compile(r"^(\.env(\..*)?|.*\.(pem|key|p12|pfx)|id_rsa.*|id_ed25519.*|credentials.*|secrets.*)$",
+                           re.S)
+
+
 def is_sensitive(path):
     """Secrets-looking file names: never store their content."""
-    import fnmatch
-    b = re.split(r"[\\/]", path or "")[-1].lower()
-    if b == ".env" or b.startswith(".env."):
-        return True
-    return any(fnmatch.fnmatch(b, p) for p in _SENSITIVE)
+    b = (path or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return _SENSITIVE_RE.match(b) is not None
 
 
 def redact(rec):

@@ -60,7 +60,7 @@ cuckcoding demo            # replay the built-in demo any time (--no-demo skips 
 cuckcoding --replay 30     # ...starting 30 minutes back
 cuckcoding diff            # plain colored diff stream (no Neovim needed)
 cuckcoding diff --replay 30
-cuckcoding watch-git DIR   # any other agent: poll a git work tree and emit its edits
+cuckcoding watch-git DIR   # any other agent: poll a git work tree and emit its edits (agents without hooks, e.g. Codex shell edits)
 cuckcoding doctor          # check that everything works
 cuckcoding clear           # empty the logs
 cuckcoding uninstall       # remove everything, restore settings.json
@@ -74,10 +74,10 @@ Every source appends JSON events to `~/.cuckcoding/events.jsonl` (`%USERPROFILE%
 
 | Source | How |
 |---|---|
-| Claude Code | PostToolUse hook (`python lib/hook.py`) in `~/.claude/settings.json` (merged, backed up, never added twice) plus a watcher that follows subagent transcripts |
-| Codex CLI / desktop | Watcher follows `~/.codex/sessions/**/rollout-*.jsonl` and parses `apply_patch` |
-| Changes made by shell commands (no hook sees them) | Automatic: when `cuckcoding` starts inside a git work tree (or with `--dir <path>`), the watcher also polls `git status` (~1 s) and types out changes nobody else reported, labelled `file change` |
-| Anything else | `cuckcoding watch-git <dir>` |
+| Claude Code | Hooks (`python lib/hook.py`) in `~/.claude/settings.json` (merged, backed up, never added twice): PostToolUse for Edit/Write/MultiEdit/NotebookEdit, plus PreToolUse + PostToolUse for **Bash**, plus a watcher that follows subagent transcripts |
+| Shell commands in Claude Code (`sed -i`, `echo >> file`, formatters, ...) | No polling: PreToolUse(Bash) snapshots the project (git work tree or plain folder, text files up to 512 KB, at most ~5000 files; contents cached privately under `~/.cuckcoding`, 50 MB cap), PostToolUse(Bash) diffs and shows exactly what the command changed, labelled with the agent. Too big or too slow: it shows nothing rather than slowing Claude down. Deleted files are ignored. If an app does not fire hooks for subagent Bash calls, those changes are not shown |
+| Codex CLI / desktop | Watcher follows `~/.codex/sessions/**/rollout-*.jsonl` and parses `apply_patch`. Rollout logs only contain the shell command text, not what it changed, so `sed -i`-style changes are not visible: run `cuckcoding watch-git .` for those |
+| Anything else (agents without hooks) | `cuckcoding watch-git <dir>` polls a git work tree (~1 s) and types out changes, labelled `file change` |
 
 Python standard library only. Paths are overridable: `CUCKCODING_HOME`, `CUCKCODING_EVENTS`, `CUCKCODING_LOG`, `CUCKCODING_CLAUDE_DIR`, `CUCKCODING_CODEX_DIR`, `CUCKCODING_NVIM`, `CUCKCODING_SPEED`.
 

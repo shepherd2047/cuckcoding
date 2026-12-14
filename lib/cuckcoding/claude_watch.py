@@ -22,6 +22,12 @@ def hook_main():
         d = json.loads(raw.decode("utf-8", "replace"))
         ti = d.get("tool_input") or {}
         tool = d.get("tool_name", "?")
+        if tool == "Bash":  # shell commands: snapshot before, diff after (Pre/PostToolUse)
+            from . import shellwatch
+            shellwatch.handle(d)
+            return 0
+        if d.get("hook_event_name") == "PreToolUse":
+            return 0
         agent = d.get("agent_type") or ("agent" if d.get("agent_id") else "main")
         recs = common.recs_from_tool(tool, ti, agent, time.time(), d.get("cwd") or "", "claude-hook")
         common.emit(recs)
