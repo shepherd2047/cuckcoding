@@ -78,6 +78,77 @@ def stop_watcher():
     viewer.stop_watcher(viewer.watcher_pid())
 
 
+def _procs():
+    """[(pid, command line)] of this user's processes."""
+    try:
+        if common.IS_WIN:
+            out = subprocess.run(["powershell", "-NoProfile", "-Command",
+                                  "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"],
+                                 capture_output=True, timeout=60).stdout.decode("utf-8", "replace")
+            rows = [l.split("\t", 1) for l in out.splitlines() if "\t" in l]
+        else:
+            out = subprocess.run(["ps", "-u", str(os.getuid()), "-o", "pid=,command="],
+                                 capture_output=True, timeout=30).stdout.decode("utf-8", "replace")
+            rows = [l.strip().split(None, 1) for l in out.splitlines() if l.strip()]
+        return [(int(r[0]), r[1]) for r in rows if len(r) == 2 and r[0].isdigit()]
+    except Exception:
+        return []
+
+
+def stop_everything(everything=False):
+    """Kill every cuckcoding process of this user: watcher, sound helpers, viewers (and their Neovim), players.
+    Default scope: this install (the lib dir we run from and the app dir). everything=True: any path with 'cuckcoding'."""
+    lib = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    keys = ["cuckcoding"] if everything else [lib, os.path.abspath(common.app_dir())]
+    keys = [k.replace("\\", "/").lower() for k in keys]
+    skip = {os.getpid(), os.getppid()}
+    if not common.IS_WIN:  # never kill our own ancestors (the shell that typed the command, a test runner)
+        try:
+            out = subprocess.run(["ps", "-u", str(os.getuid()), "-o", "pid=,ppid="], capture_output=True,
+                                 timeout=30).stdout.decode().split()
+            par = dict(zip(map(int, out[0::2]), map(int, out[1::2])))
+            p = os.getpid()
+            while p in par and p > 1:
+                p = par[p]
+                skip.add(p)
+        except Exception:
+            pass
+    victims = [(pid, cmd) for pid, cmd in _procs()
+               if pid not in skip and any(k in cmd.replace("\\", "/").lower() for k in keys)
+               and not cmd.lstrip().startswith(("ps ", "grep "))]
+    wp = None
+    try:
+        with open(common.pid_path()) as f:
+            wp = int(f.read().strip())
+    except Exception:
+        pass
+    pids = {pid for pid, _ in victims}
+    if wp and wp not in skip and common.pid_alive(wp):
+        pids.add(wp)
+    for pid in pids:
+        common.kill_pid(pid)
+    deadline = time.time() + 2
+    while time.time() < deadline and any(common.pid_alive(p) for p in pids):
+        time.sleep(0.1)
+    for pid in pids:
+        if common.pid_alive(pid) and not common.IS_WIN:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except Exception:
+                pass
+    try:
+        os.remove(common.pid_path())
+    except OSError:
+        pass
+    return len(pids)
+
+
+def cmd_stop(args):
+    n = stop_everything("--all" in args)
+    print("cuckcoding: stopped %d process(es)" % n)
+    return 0
+
+
 def cmd_setup():
     """Called by install.sh after files are copied: register enabled adapters."""
     names = []
@@ -255,7 +326,7 @@ def main(argv):
         from . import viewer
         return viewer.typing([])
     if argv[0] in ("-h", "--help", "help"):
-        print("usage: cuckcoding [--replay N | open | demo | --no-demo | --plain | --mute | diff [--replay N] | clear | doctor | uninstall | watch-git DIR | version]")
+        print("usage: cuckcoding [--replay N | open | demo | --no-demo | --plain | --mute | diff [--replay N] | clear | stop | doctor | uninstall | watch-git DIR | version]")
         return 0
     c, rest = argv[0], argv[1:]
     if c in ("diff",):
@@ -266,9 +337,20 @@ def main(argv):
         return viewer.typing(argv[1:] if c == "type" else argv)
     if c == "demo":
         from . import viewer
+        if "--then-watch" in rest:  # play the demo, then keep watching: reuse the first-run flow
+            try:
+                os.remove(viewer.first_run_path())
+            except OSError:
+                pass
+            return viewer.typing([r for r in rest if r != "--then-watch"])
         return viewer.typing(["demo"] + rest)
     if c == "open":
         from . import opener
+        if "--window" in rest:
+            rest = [r for r in rest if r != "--window"]
+        elif opener.agent_env():
+            print(opener.AGENT_MSG)
+            return 0
         return opener.main(rest)
     if c == "hook":
         from .claude_watch import hook_main
@@ -281,6 +363,8 @@ def main(argv):
         return gitwatch.main(rest)
     if c == "print":
         return cmd_print(rest)
+    if c == "stop":
+        return cmd_stop(rest)
     if c == "clear":
         return cmd_clear()
     if c == "doctor":

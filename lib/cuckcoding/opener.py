@@ -17,6 +17,19 @@ MANUAL = """cuckcoding: could not open a window by itself. Do this by hand:
   Or use the Terminal panel of your coding app and type cuckcoding there."""
 
 
+AGENT_VARS = ("CLAUDECODE", "AI_AGENT", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID")
+AGENT_MSG = ("cuckcoding: this looks like an AI agent's shell, so no separate window was opened.\n"
+             "Run `cuckcoding demo --then-watch` in your app's terminal panel instead\n"
+             "(Claude desktop: run_in_terminal tool; otherwise open a new terminal tab in this app and type it).\n"
+             "Only if the user explicitly wants a separate window: `cuckcoding open --window`.")
+
+
+def agent_env(env=None):
+    """True if the environment looks like an AI agent's shell (Claude Code, Codex, ...)."""
+    env = os.environ if env is None else env
+    return any(env.get(k) for k in AGENT_VARS) or any(k.startswith("CODEX_") and env[k] for k in env)
+
+
 def exe_path(platform=None):
     """Absolute launcher path (the new window may not have PATH set up yet)."""
     platform = platform or sys.platform

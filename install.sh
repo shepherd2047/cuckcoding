@@ -156,18 +156,12 @@ python3 -I "$APP/lib/cc.py" doctor || say "doctor reported problems (see above)"
 say "done."
 cat <<MSG
 
-Next step: open the viewer. Easiest: ask your coding agent "open cuckcoding for me".
-Or do it yourself:
-  - in your coding app: open its Terminal panel (VS Code / Cursor: menu View > Terminal), type  cuckcoding  and press Enter
-  - macOS: press Command+Space, type Terminal, press Return, type  cuckcoding , press Return
-  - Linux: press Ctrl+Alt+T, type  cuckcoding , press Enter
-It first plays a short demo by itself. Put that window next to your agent's window and leave it open. Press q in it to close.
+Next step: start the viewer in your coding app's own terminal panel (this installer never opens a window).
+Easiest: ask your coding agent "show me cuckcoding". Or do it yourself:
+  - in your coding app: open its Terminal panel (Claude/Codex app: Ctrl+\` or the Terminal button; VS Code / Cursor: menu View > Terminal), type  cuckcoding demo --then-watch  and press Enter
+  - plain terminal: open a new tab, type  cuckcoding demo --then-watch , press Enter
+It plays a short demo by itself, then keeps watching. Leave it open next to your agent. Press q in it to close.
 MSG
-if [ "$YES" != 1 ] && [ -t 0 ] && [ -t 1 ]; then
-  printf "Open it now in a new window? [Y/n] "
-  read -r ans || ans=n
-  case "$ans" in n|N|no|NO) ;; *) python3 -I "$APP/lib/cc.py" open || true ;; esac
-fi
 }
 
 main "$@"
