@@ -2,11 +2,11 @@
 
 **Watch your AI agent write your code, one keystroke at a time. For humans who no longer have to.**
 
-> You never wrote code. You just say what you want, and an agent does it: on your machine, in your repo, while you watch from the chair in the corner.
+> You don't write code anymore. An agent does it: on your machine, in your repo, while you watch from the chair in the corner.
 > **cuckcoding** gives you the best seat in the room: every keystroke, every file it gets its hands on without asking. The typos are fake. It's putting on a show for you.
 > For vibe coders who like to watch.
 
-> 你从来没写过代码。你只负责说出想要什么，然后 agent 就在你的电脑上、你的项目里替你办了，而你坐在角落那把椅子上看着。
+> 你再也不手写代码了。agent 在你的电脑上、你的项目里替你写，而你坐在角落那把椅子上看着。
 > **cuckcoding** 给你留了房间里最好的位置：每一次敲键，每一个它没问你就上了手的文件。打错字是故意演出来的，演给你看。
 > 献给喜欢在一旁看着的 vibe coder。
 
