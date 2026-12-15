@@ -8,7 +8,7 @@ Ask Codex or Claude Code for a change. In the terminal beside your chat, **cuckc
 
 **cuckcoding** 把角落那把椅子搬进了侧栏。你在左边提要求，在右边看它一行行写代码。
 
-![A user asks Codex for a Chinese greeting, then a test. The cuckcoding terminal on the right replays the edits to cli.py, greet.py and test_greet.py.](assets/demo.gif)
+![As Codex takes over a six-year-old repo, cuckcoding replays each edit on the right. The developer becomes a spectator in the corner. Asked whether to stop, they erase “Yes” and type “No. Slower.” Codex puts them on Spectator Pro with auto-renewal. They type “Thank you.”](assets/demo.gif)
 
 *The chat is illustrated. The terminal uses cuckcoding’s Python viewer to replay sample Codex patches. The pauses, typos and backspaces are for show.*
 
