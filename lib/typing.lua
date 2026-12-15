@@ -95,10 +95,11 @@ local function snd_send(line)
   if snd.stdin then pcall(function() snd.stdin:write(line .. "\n") end) end
 end
 
-local function click(name) -- throttled; the helper throttles too
+local function click(name)
   if not snd.on or snd.muted then return end
   local now = uv.hrtime()
-  if now - snd.last < 40e6 then return end
+  -- Coalesce redraws, leaving accents and phrase timing to the sound helper.
+  if now - snd.last < 12e6 then return end
   snd.last = now
   snd_send(name)
 end
@@ -409,6 +410,7 @@ local function type_text(text, row, col, cap)
   end
   local deadline = uv.hrtime() + (cap + 2) * 1e9
   local acc = 0
+  local cue
   local function ins(s)
     local parts = vim.split(s, "\n", { plain = true })
     vim.api.nvim_buf_set_text(buf, row, col, row, col, parts)
@@ -419,13 +421,8 @@ local function type_text(text, row, col, cap)
     if uv.hrtime() > deadline then acc = 0 end
     if acc >= 4 then
       set_cursor(row, col); show_cursor(row, col)
+      if cue then click(cue); cue = nil end
       sleep(acc); acc = 0
-      if scale >= 0.3 then -- instant runs and fast-forward stay silent
-        if st.del then click("backspace")
-        elseif st.s == " " then click("space")
-        elseif st.s == "\n" then click("return")
-        else click("key") end
-      end
     end
     if st.del then
       if col > 0 then
@@ -436,7 +433,13 @@ local function type_text(text, row, col, cap)
       ins(st.s)
     end
     set_cursor(row, col)
+    if scale < 0.3 then cue = "bulk"
+    elseif st.del then cue = "backspace"
+    elseif st.s == "\n" then cue = "return"
+    elseif st.s == " " or st.s == "\t" then cue = "space"
+    elseif not st.s:match("^%s+$") then cue = "key" end
   end
+  if cue then click(cue) end
   if rest and rest ~= "" then
     local lines = {}
     for line in (rest .. "\n"):gmatch("(.-)\n") do lines[#lines + 1] = line end
@@ -446,7 +449,7 @@ local function type_text(text, row, col, cap)
       local s = lines[k] .. ((k < #lines) and "\n" or "")
       ins(s)
       set_cursor(row, col); show_cursor(row, col)
-      if k % 8 == 1 then click("return") end -- fast-forward: a click every few lines
+      if s:find("%S") then click("bulk") end
       sleep(per)
     end
   end
@@ -537,6 +540,7 @@ local function do_edit(ev)
   vim.api.nvim_buf_set_text(buf, r, c, r2, c2, { "" })
   set_cursor(r, c)
   show_cursor(r, c)
+  if old ~= "" then click("backspace") end
   sleep(80)
   type_text(new, r, c, cap_for(12))
   clear_cursor()

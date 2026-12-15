@@ -3,9 +3,11 @@ import sys
 import json
 import wave
 import math
+import random
 import struct
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from helpers import Sandbox, ROOT
 
@@ -41,8 +43,16 @@ class SoundTest(Sandbox):
                 data = struct.unpack("<%dh" % w.getnframes(), w.readframes(w.getnframes()))
             peak = 20 * math.log10(max(abs(x) for x in data) / 32767)
             self.assertAlmostEqual(peak, gen_sounds.PEAK_DBFS, delta=0.3)
-        for n in sound.KEYS + sound.SPECIAL:  # the committed files exist
-            self.assertTrue(os.path.exists(os.path.join(sound.SOUNDS, n + ".wav")), n)
+
+    def test_recorded_keys_share_pcm_format(self):
+        samples = set()
+        for n in sound.KEYS + sound.SPECIAL:
+            with wave.open(os.path.join(sound.SOUNDS, n + ".wav")) as w:
+                self.assertEqual((w.getnchannels(), w.getsampwidth(), w.getframerate()), (1, 2, 44100))
+                frames = w.readframes(w.getnframes())
+                self.assertTrue(any(frames))
+                self.assertNotIn(frames, samples)
+                samples.add(frames)
 
     def test_mute_persists(self):
         p, _ = self.player()
@@ -94,13 +104,59 @@ class SoundTest(Sandbox):
         self.assertTrue(p.play("backspace"))
         self.assertTrue(spawned[1][3].endswith("backspace.wav"))
         n = 0
-        for _ in range(100):  # 100 keys in one second at 1 ms spacing
+        for _ in range(100):  # 100 keys in one second
             t[0] += 0.01
             n += p.play("key")
-        self.assertLessEqual(n, 27)
+        self.assertTrue(5 <= n <= 17)
         self.assertTrue(all(c[3].split(os.sep)[-1][:3] == "key" for c in spawned[2:]))
         vols = {float(c[2]) for c in spawned[2:]}
-        self.assertTrue(all(0.4 <= v <= 0.6 for v in vols) and len(vols) > 1)
+        self.assertTrue(all(0.22 <= v <= 0.55 for v in vols))
+        self.assertGreater(max(vols) - min(vols), .1)
+        self.assertTrue(all(a[3] != b[3] for a, b in zip(spawned, spawned[1:])))
+
+    def test_rhythm_accents_pauses_and_leaves_space(self):
+        r = sound.Rhythm(random.Random(4))
+        first = r.accent("key", 0)
+        self.assertEqual(r.accent("key", .02), 0)
+        second = r.accent("key", .10)
+        self.assertTrue(0 < second < first)
+        self.assertGreater(r.accent("key", .60), second)
+        self.assertLess(r.accent("space", .70), first)
+        self.assertGreater(r.accent("return", .80), second)
+        self.assertEqual(r.accent("return", 1.15), 0)
+        self.assertEqual(r.accent("return", 1.65), 0)
+        self.assertGreater(r.accent("key", 1.75), second)
+
+    def test_bulk_is_sparse_and_quiet(self):
+        r = sound.Rhythm(random.Random(1))
+        hits = [r.accent("bulk", t / 100) for t in range(100)]
+        self.assertTrue(3 <= sum(bool(h) for h in hits) <= 6)
+        self.assertLess(max(hits), .5)
+
+    def test_cues_follow_visible_changes_including_last_character(self):
+        p, _ = self.player()
+        v = plain.Viewer(sound=p)
+        visible, heard = [], []
+        v.draw = lambda: visible.append(v.text)
+        v.sleep = lambda ms: None
+        p.play = lambda name: heard.append((name, visible[-1]))
+        steps = [("a", 0), (" ", 80), ("b", 100), (None, 110), ("x", 110), ("\n", 100)]
+        with patch.object(plain, "build_steps", return_value=steps):
+            v.type_text("a x\n")
+        self.assertEqual(heard, [("key", "a"), ("space", "a "), ("key", "a b"),
+                                 ("backspace", "a "), ("key", "a x"), ("return", "a x\n")])
+
+    @unittest.skipUnless(os.name == "nt", "WinMM")
+    def test_windows_overlapping_silent_buffers(self):
+        if not sound.Player().available:
+            self.skipTest("no sound device")
+        output = sound.WaveOut(44100)
+        try:
+            self.assertTrue(output.play(bytes(11024)))
+            self.assertTrue(output.play(bytes(11024)))
+        finally:
+            output.close()
+        self.assertFalse(output.voices)
 
     def test_viewer_header_and_keys(self):
         p, _ = self.player()

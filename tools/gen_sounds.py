@@ -2,7 +2,7 @@
 """Synthesize the soft, MacBook-ish key click WAVs (no recordings used; pure math).
 
 Each sound is a very short band-passed noise burst (mid-high, ~1.5-4 kHz) with a fast exponential decay,
-plus a tiny low thump (~150-250 Hz). Output: lib/cuckcoding/sounds/*.wav (mono, 16-bit, 22.05 kHz).
+plus a tiny low thump (~150-250 Hz). Experimental only. The viewer ships with recorded keys.
 
     python3 tools/gen_sounds.py [outdir]
 """
@@ -72,8 +72,7 @@ def write_wav(path, samples):
 
 
 def main(outdir=None):
-    outdir = outdir or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                                    "lib", "cuckcoding", "sounds")
+    outdir = outdir or "synthetic-sounds"
     os.makedirs(outdir, exist_ok=True)
     for name, spec in SPECS.items():
         write_wav(os.path.join(outdir, name + ".wav"), render(spec))

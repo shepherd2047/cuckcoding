@@ -68,6 +68,8 @@ You need **Python 3.7+** with no extra packages. Neovim 0.9+ is optional. Withou
 
 Click inside the viewer. Press `m` to mute or unmute, `+` / `-` to adjust the volume, and `q` to quit.
 
+The viewer plays [recorded keystrokes](lib/cuckcoding/sounds/CREDITS.md) in short bursts as the code appears. Fast edits get fewer clicks. Pauses stay quiet.
+
 ## What shows up
 
 - **Codex** — The viewer follows local sessions in `~/.codex/sessions/` and picks up `apply_patch` edits. A shell command such as `sed -i` can change files without recording a patch.

@@ -331,6 +331,7 @@ class Viewer:
             steps = [s for k, s in enumerate(steps) if s[0] is not None and not (k + 1 < len(steps) and steps[k + 1][0] is None)]
         deadline = time.monotonic() + cap + 2
         acc = 0.0
+        cue = None
         self.show_cursor = True
         for ch, d in steps:
             acc += d * scale
@@ -338,11 +339,11 @@ class Viewer:
                 acc = 0
             if acc >= 4:
                 self.draw()
+                if cue:
+                    self.click(cue)
+                    cue = None
                 self.sleep(acc)
                 acc = 0
-                if scale >= 0.3:  # instant runs and fast-forward stay silent
-                    from . import sound as _s
-                    self.click("backspace" if ch is None else (_s.sound_for(ch) or "key"))
             if ch is None:
                 if self.pos > 0:
                     self.text = self.text[: self.pos - 1] + self.text[self.pos:]
@@ -350,6 +351,12 @@ class Viewer:
             else:
                 self.text = self.text[: self.pos] + ch + self.text[self.pos:]
                 self.pos += len(ch)
+            if self.sound and (not ch or not ch.isspace() or len(ch) == 1):
+                from . import sound as _s
+                cue = "bulk" if scale < .3 else _s.sound_for(ch)
+        if cue:
+            self.draw()
+            self.click(cue)
         if rest:
             lines = rest.split("\n")
             per = min(40, 4000 / max(1, len(lines)))
@@ -358,8 +365,8 @@ class Viewer:
                 self.text = self.text[: self.pos] + s + self.text[self.pos:]
                 self.pos += len(s)
                 self.draw()
-                if k % 8 == 0:  # fast-forward: a click every few lines
-                    self.click("return")
+                if ln.strip():
+                    self.click("bulk")
                 self.sleep(per)
         self.draw()
 
@@ -411,6 +418,8 @@ class Viewer:
         self.mark = None
         self.text = self.text[:pos] + self.text[pos + len(old):]
         self.draw()
+        if old:
+            self.click("backspace")
         self.sleep(80)
         self.type_text(new)
         self.show_cursor = False
