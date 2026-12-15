@@ -1,6 +1,7 @@
-# Re-record: replace REPO with this repo path, then `vhs assets/demo.tape`.
+# Record the standalone terminal demo. The README's demo.gif shows a separate two-pane session.
+# Replace REPO with this repo path, then run `vhs assets/demo.tape`.
 # Uses the built-in `cuckcoding demo` in a throwaway HOME so no personal paths show up.
-Output assets/demo.gif
+Output assets/terminal-demo.gif
 Set Shell "bash"
 Set FontSize 16
 Set Width 1200
