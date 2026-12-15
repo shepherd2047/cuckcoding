@@ -22,7 +22,6 @@ import datetime
 from . import common
 from .watch import FollowAdapter
 
-MAXAGE = 6 * 3600
 HOLD = 3.0  # seconds to wait for the tool output so the file on disk is already patched
 
 
@@ -207,17 +206,9 @@ class CodexAdapter(FollowAdapter):
     name = "codex"
     hold = HOLD
 
-    def files(self):
-        out, now = [], time.time()
+    def paths(self):
         pat = os.path.join(common.codex_dir(), "sessions", "**", "rollout-*.jsonl")
-        for f in glob.glob(pat, recursive=True):
-            try:
-                st = os.stat(f)
-                if now - st.st_mtime <= MAXAGE:
-                    out.append((f, st))
-            except OSError:
-                pass
-        return out
+        return glob.iglob(pat, recursive=True)
 
     def parse(self, path, lines, ctx):
         out = []

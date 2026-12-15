@@ -7,21 +7,23 @@ from collections import OrderedDict
 
 from . import common
 
-LEARN_MAX = 8 * 1024 * 1024   # bigger existing transcripts are not replayed at startup
+MAXAGE = 6 * 3600  # only used when discovering a previously unknown transcript
+LEARN_MAX = 8 * 1024 * 1024
 LEARN_HEAD = 256 * 1024
 SEEN_MAX = 20000
 MAX_RECS_PER_POLL = 300
 
 
 class FollowAdapter(object):
-    """Follow files incrementally. Subclasses define name, files(), parse(), tick(), accept()."""
+    """Follow files incrementally. Subclasses define name, paths(), parse(), tick(), accept()."""
     name = "?"
 
     def __init__(self):
         self.state = {}   # path -> {"pos", "buf", "ctx"}
+        self._idle = {}   # path -> original size, until the first change
         self.first = True
 
-    def files(self):
+    def paths(self):
         return []
 
     def parse(self, path, lines, ctx):
@@ -33,10 +35,10 @@ class FollowAdapter(object):
     def accept(self, rec):
         return True
 
-    def _read(self, path, pos, buf):
+    def _read(self, path, pos, buf, limit=LEARN_MAX):
         with open(path, "rb") as fh:
             fh.seek(pos)
-            data = fh.read(8 * 1024 * 1024)
+            data = fh.read(limit)
         if not data:
             return pos, [], buf
         newpos = pos + len(data)
@@ -46,31 +48,44 @@ class FollowAdapter(object):
             left = b""
         return newpos, [p.decode("utf-8", "replace") for p in parts], left
 
+    def _learn(self, path, size, state):
+        """Recover context up to the original EOF, never consuming the new append."""
+        limit = LEARN_HEAD if size > LEARN_MAX else size
+        _, lines, tail = self._read(path, 0, b"", limit)
+        state["pos"] = size
+        if limit == size:
+            state["buf"] = tail
+        try:
+            self.parse(path, lines, state["ctx"])
+        except Exception as e:
+            log_error("%s: %s: %s" % (self.name, os.path.basename(path), e))
+        finally:
+            state["ctx"].pop("pending", None)
+
     def poll(self):
-        out = []
-        for f, st in self.files():
+        out, idle = [], {}
+        cutoff = time.time() - MAXAGE
+        for f in self.paths():
+            try:
+                st = os.stat(f)
+            except OSError:
+                continue
             s = self.state.get(f)
             if s is None:
-                s = self.state[f] = {"pos": 0, "buf": b"", "ctx": {}}
-                if self.first:
-                    # existing file at startup: learn context (cwd etc.) but emit nothing
-                    try:
-                        if st.st_size > LEARN_MAX:
-                            # huge transcript: learn from the head only, then skip to the end (no replay flood)
-                            with open(f, "rb") as fh:
-                                head = fh.read(LEARN_HEAD)
-                            ls = head.split(b"\n")[:-1]
-                            self.parse(f, [p.decode("utf-8", "replace") for p in ls], s["ctx"])
-                            s["ctx"].pop("pending", None)
-                            s["pos"], s["buf"] = st.st_size, b""
-                        else:
-                            pos, ls, left = self._read(f, 0, b"")
-                            self.parse(f, ls, s["ctx"])
-                            s["ctx"].pop("pending", None)
-                            s["pos"], s["buf"] = pos, left
-                    except Exception:
-                        s["pos"] = st.st_size
+                # Windows can leave mtime unchanged until the writer closes its
+                # handle. Once discovered, follow byte offsets regardless of age.
+                size = self._idle.get(f)
+                if size == st.st_size or (size is None and (self.first or st.st_mtime < cutoff)):
+                    idle[f] = st.st_size
                     continue
+                s = self.state[f] = {"pos": 0, "buf": b"", "ctx": {}}
+                if size and size < st.st_size:
+                    try:
+                        self._learn(f, size, s)
+                    except OSError:
+                        del self.state[f]
+                        idle[f] = size
+                        continue
             if st.st_size < s["pos"]:
                 s["pos"], s["buf"] = 0, b""
             if st.st_size > s["pos"]:
@@ -80,6 +95,7 @@ class FollowAdapter(object):
                 except Exception as e:
                     log_error("%s: %s: %s" % (self.name, os.path.basename(f), e))
             out += self.tick(s["ctx"])
+        self._idle = idle
         self.first = False
         return out
 

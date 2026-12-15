@@ -27,6 +27,59 @@ def line(typ, payload, ts="2026-12-13T02:58:26.344Z"):
 
 
 class CodexTest(Sandbox):
+    def test_open_rollout_with_stale_mtime(self):
+        from cuckcoding.codex import CodexAdapter
+        day = os.path.join(self.home, ".codex", "sessions", "2026", "12", "13")
+        os.makedirs(day)
+        path = os.path.join(day, "rollout-long-lived.jsonl")
+
+        def append(record):
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(record)
+            # Simulate a Windows writer keeping the handle open past six hours.
+            os.utime(path, (1000000000, 1000000000))
+
+        def write(cid):
+            return line("response_item", {"type": "custom_tool_call", "name": "apply_patch",
+                                          "call_id": cid, "input": PATCH})
+
+        append(line("session_meta", {"cwd": self.home}))
+        append(write("history"))
+        for stale_at_start in (False, True):
+            with self.subTest(stale_at_start=stale_at_start):
+                os.utime(path, (1000000000, 1000000000) if stale_at_start else None)
+                ad = CodexAdapter()
+                self.assertEqual(ad.poll(), [])
+                cid = "live-" + str(stale_at_start)
+                append(write(cid))
+                self.assertEqual(ad.poll(), [])  # wait for tool output
+                append(line("response_item", {"type": "custom_tool_call_output", "call_id": cid}))
+                events = ad.poll()
+                self.assertEqual(len(events), 3)
+                self.assertEqual(events[0]["file"], os.path.join(self.home, "src", "new.py"))
+                self.assertEqual(events[0]["id"], "codex:%s#0" % cid)
+                os.utime(path, None)  # closing the handle must not replay anything
+                self.assertEqual(ad.poll(), [])
+
+    def test_active_rollout_keeps_pending_events_when_timestamp_ages_out(self):
+        from cuckcoding.codex import CodexAdapter
+        day = os.path.join(self.home, ".codex", "sessions")
+        os.makedirs(day)
+        path = os.path.join(day, "rollout-open.jsonl")
+        ad = CodexAdapter()
+        ad.poll()
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(line("session_meta", {"cwd": self.home}))
+            f.write(line("response_item", {"type": "custom_tool_call", "name": "apply_patch",
+                                           "call_id": "pending", "input": PATCH}))
+        self.assertEqual(ad.poll(), [])
+        os.utime(path, (1000000000, 1000000000))
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(line("response_item", {"type": "custom_tool_call_output", "call_id": "pending"}))
+        os.utime(path, (1000000000, 1000000000))
+        self.assertEqual(len(ad.poll()), 3)
+        self.assertEqual(ad.poll(), [])
+
     def test_parse_patch(self):
         from cuckcoding.codex import parse_patch
         recs = parse_patch(PATCH, "/w")

@@ -11,7 +11,6 @@ from . import common
 from .watch import FollowAdapter
 
 TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
-MAXAGE = 6 * 3600
 _ansi = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -77,17 +76,9 @@ class ClaudeAdapter(FollowAdapter):
         FollowAdapter.__init__(self)
         self._labels = {}
 
-    def files(self):
-        out, now = [], time.time()
+    def paths(self):
         pat = os.path.join(common.claude_dir(), "projects", "*", "*", "subagents", "agent-*.jsonl")
-        for f in glob.glob(pat):
-            try:
-                st = os.stat(f)
-                if now - st.st_mtime <= MAXAGE:
-                    out.append((f, st))
-            except OSError:
-                pass
-        return out
+        return glob.iglob(pat)
 
     def label(self, path, agent_id):
         if path in self._labels:
