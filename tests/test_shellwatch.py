@@ -51,7 +51,7 @@ class ShellHookTest(Sandbox):
     def test_git_append_is_one_edit_with_agent(self):
         self.make_git()
         self.run_cmd("echo four >> a.txt", agent_type="reviewer")
-        ev = self.events()
+        ev = self.edits()
         self.assertEqual(len(ev), 1, ev)
         self.assertEqual(ev[0]["tool"], "Edit")
         self.assertEqual(ev[0]["agent"], "reviewer")
@@ -64,7 +64,7 @@ class ShellHookTest(Sandbox):
         self.make_git()
         self.run_cmd("echo four >> a.txt")
         self.run_cmd("printf 'one\\nTWO\\nthree\\nfour\\n' > a.txt")
-        ev = self.events()
+        ev = self.edits()
         self.assertEqual(len(ev), 2)
         self.assertIn("two", ev[1]["old"])
         self.assertIn("TWO", ev[1]["new"])
@@ -73,7 +73,7 @@ class ShellHookTest(Sandbox):
     def test_new_file_is_write(self):
         self.make_git()
         self.run_cmd("printf 'hello\\n' > new.txt")
-        ev = self.events()
+        ev = self.edits()
         self.assertEqual([(e["tool"], os.path.basename(e["file"]), e["content"]) for e in ev],
                          [("Write", "new.txt", "hello\n")])
 
@@ -82,15 +82,15 @@ class ShellHookTest(Sandbox):
         self.run_cmd("ls >/dev/null")
         self.run_cmd("touch a.txt")
         self.run_cmd("rm a.txt")
-        self.assertEqual(self.events(), [])
+        self.assertEqual(self.edits(), [])
 
     def test_crlf_file_in_git(self):
         # Windows: a CRLF working file; with core.autocrlf=true (Git for Windows' default) git keeps LF
         self.make_git(newline="\r\n")
         self.run_cmd("touch a.txt")
-        self.assertEqual(self.events(), [])  # only line endings differ from the index: not an edit
+        self.assertEqual(self.edits(), [])  # only line endings differ from the index: not an edit
         self.run_cmd("printf 'four\\r\\n' >> a.txt")
-        ev = self.events()
+        ev = self.edits()
         self.assertEqual(len(ev), 1, ev)
         self.assertNotIn("one", ev[0]["old"] + ev[0]["new"])  # just the appended line, not the whole file
         self.assertIn("four", ev[0]["new"])
@@ -101,7 +101,7 @@ class ShellHookTest(Sandbox):
         self.run_cmd("echo gamma >> n.txt", agent_type="sub:x")
         self.run_cmd("echo again >> n.txt")
         self.run_cmd("printf 'z\\n' > fresh.txt")
-        ev = self.events()
+        ev = self.edits()
         self.assertEqual([e["tool"] for e in ev], ["Edit", "Edit", "Write"])
         self.assertEqual(ev[0]["agent"], "sub:x")
         self.assertIn("gamma", ev[0]["new"])
@@ -124,7 +124,7 @@ class ShellHookTest(Sandbox):
         common.emit([{"ts": time.time(), "agent": "main", "tool": "Edit", "file": os.path.join(self.proj, "a.txt"),
                       "old": "three", "new": "three\nfour"}])
         self.hook("PostToolUse", tool_use_id="d1")
-        self.assertEqual(len(self.events()), 1, self.events())
+        self.assertEqual(len(self.edits()), 1, self.edits())
 
     def test_huge_dir_degrades_silently(self):
         from cuckcoding import shellwatch
@@ -140,7 +140,7 @@ class ShellHookTest(Sandbox):
             shellwatch.handle(dict(d, hook_event_name="PostToolUse"))
         finally:
             shellwatch.MAX_ENTRIES = old
-        self.assertEqual(self.events(), [])
+        self.assertEqual(self.edits(), [])
 
     def test_missing_and_garbage_input_is_silent(self):
         for raw in (b"", b"not json", b"[]", b'{"tool_name":"Bash","hook_event_name":"PostToolUse","cwd":"/nonexistent"}'):
@@ -197,7 +197,7 @@ class ShellSettingsTest(Sandbox):
             ours = [g for g in d["hooks"][ev] if any(settings.is_ours(h["command"]) for h in g["hooks"])]
             self.assertEqual(len(ours), 1, ev)
             self.assertEqual(ours[0]["matcher"], matcher)
-        self.assertIn("Bash", d["hooks"]["PostToolUse"][-1]["matcher"].split("|"))
+        self.assertEqual(d["hooks"]["PostToolUse"][-1]["matcher"], "*")
         self.assertEqual(settings.uninstall(), "removed")
         self.assertEqual(self.load(), orig)
 
@@ -211,7 +211,7 @@ class ShellSettingsTest(Sandbox):
         d = self.load()
         self.assertEqual(len(d["hooks"]["PostToolUse"]), 1)
         self.assertEqual(d["hooks"]["PostToolUse"][0]["matcher"], settings.MATCHER)
-        self.assertEqual(d["hooks"]["PreToolUse"][0]["matcher"], "Bash")
+        self.assertEqual(d["hooks"]["PreToolUse"][0]["matcher"], "*")
         self.assertEqual(settings.install(), "already")
         self.assertEqual(settings.uninstall(), "removed")
         self.assertEqual(self.load(), {})
