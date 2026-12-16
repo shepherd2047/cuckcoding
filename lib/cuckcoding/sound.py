@@ -13,6 +13,9 @@ import time
 import random
 import shutil
 import subprocess
+import threading
+import atexit
+import signal
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOUNDS = os.path.join(HERE, "sounds")
@@ -21,6 +24,9 @@ SPECIAL = ("space", "return", "backspace")
 DEFAULT = {"muted": False, "volume": 0.5}
 MIN_GAP = 0.040
 STEP = 0.1
+MAX_PLAYERS = 8   # hard cap of concurrent player processes
+MAX_AGE = 3.0     # seconds; an older player is killed and reaped
+WATCHDOG_INTERVAL = 1.0
 
 
 def data_dir():
@@ -191,7 +197,8 @@ class WaveOut:
 class Player:
     """Plays key sounds. Cheap: one tiny process per sound on mac/linux, in-memory waveOut on Windows."""
 
-    def __init__(self, plat=None, which=shutil.which, spawn=None, clock=time.monotonic, rng=None, load_state=True):
+    def __init__(self, plat=None, which=shutil.which, spawn=None, clock=time.monotonic, rng=None, load_state=True,
+                 watchdog=None, watchdog_interval=WATCHDOG_INTERVAL):
         self.plat = plat or platform()
         self.which = which
         self.clock = clock
@@ -200,7 +207,14 @@ class Player:
         st = load() if load_state else dict(DEFAULT)
         self.muted, self.volume = st["muted"], st["volume"]
         self.rhythm = Rhythm(self.rng)
-        self.procs = []
+        self.procs = []  # every un-reaped child; a handle leaves only after poll()!=None or kill()+wait()
+        self._started = {}  # id(proc) -> clock() at spawn
+        self._lock = threading.RLock()
+        self._stop = threading.Event()
+        self._thread = None
+        self.watchdog_interval = watchdog_interval
+        self._watchdog = (spawn is None) if watchdog is None else bool(watchdog)
+        atexit.register(self.close)
         self.mem = {}
         self.output = None
         self.previous = None
@@ -258,27 +272,103 @@ class Player:
             cmd = player_cmd(self.plat, path, vol, self.which)
             if not cmd:
                 return False
-            self._reap()
-            self.procs.append(self._spawn(cmd))
+            with self._lock:
+                if self._stop.is_set():
+                    return False
+                self._reap()
+                if len(self.procs) >= MAX_PLAYERS:
+                    return False  # drop the sound, never spawn a 9th
+                proc = self._spawn(cmd)
+                self.procs.append(proc)
+                self._started[id(proc)] = self.clock()
+                self._start_watchdog()
             return True
         except Exception:
             return False
 
     def _popen(self, cmd):
-        kw = {"start_new_session": True} if os.name != "nt" else {}
+        # Same session and process group as the helper on purpose: players must not outlive it.
+        # They are also tracked in self.procs and killed + reaped by close().
         return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, **kw)
+                                stderr=subprocess.DEVNULL)
 
-    def _reap(self):
-        """poll() finished children so none stays a zombie; drop stragglers."""
-        alive = []
-        for p in self.procs:
+    def _kill_reap(self, p, timeout=0.3):
+        """kill() then wait(); True once the child is reaped."""
+        for _ in range(2):
             try:
-                if p.poll() is None:
-                    alive.append(p)
+                p.kill()
             except Exception:
                 pass
-        self.procs = alive[-8:]
+            try:
+                p.wait(timeout=timeout)
+                return True
+            except subprocess.TimeoutExpired:
+                continue
+            except Exception:
+                try:
+                    if p.poll() is not None:
+                        return True
+                except Exception:
+                    pass
+        return False
+
+    def _reap(self):
+        """poll() finished children, kill+wait those older than MAX_AGE. Handles that are
+        not reaped stay in self.procs (and count against the cap)."""
+        with self._lock:
+            keep = []
+            now = self.clock()
+            for p in self.procs:
+                try:
+                    done = p.poll() is not None
+                except Exception:
+                    done = False
+                if not done and now - self._started.get(id(p), now) >= MAX_AGE:
+                    done = self._kill_reap(p)
+                if done:
+                    self._started.pop(id(p), None)
+                else:
+                    keep.append(p)
+            self.procs = keep
+
+    def watchdog_once(self):
+        """One watchdog tick (reap + age kill); the thread calls this every interval."""
+        self._reap()
+
+    def _start_watchdog(self):
+        if not self._watchdog or self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._watch, name="sound-watchdog", daemon=True)
+        self._thread.start()
+
+    def _watch(self):
+        while not self._stop.wait(self.watchdog_interval):
+            try:
+                self.watchdog_once()
+            except Exception:
+                pass
+
+    def close(self):
+        """Stop the watchdog, kill and reap every child. Idempotent."""
+        self._stop.set()
+        with self._lock:
+            keep = []
+            for p in self.procs:
+                try:
+                    done = p.poll() is not None
+                except Exception:
+                    done = False
+                if not done:
+                    done = self._kill_reap(p, timeout=1.0)
+                if not done:
+                    keep.append(p)
+            self.procs = keep
+            self._started = {id(p): self._started.get(id(p), 0) for p in keep}
+        if self.output is not None:
+            try:
+                self.output.close()
+            except Exception:
+                pass
 
     def _play_win(self, path, vol):
         key = (path, max(0.01, round(vol, 2)))
@@ -318,27 +408,60 @@ class Player:
         return True
 
 
-def helper_main(stdin=None):
-    p = Player()
-    sys.stdout.write("state %d %d %.2f\n" % (p.available, p.muted, p.volume))
-    sys.stdout.flush()
-    for line in (stdin or sys.stdin):
-        parts = line.split()
-        if not parts:
-            continue
-        c = parts[0]
-        if c == "quit":
-            break
-        if c == "mute" and len(parts) > 1:
-            p.set_muted(parts[1] == "1")
-        elif c == "vol" and len(parts) > 1:
+def _parent_watch(p, ppid, interval, stop):
+    """Exit the helper (after killing every player) when the parent dies, e.g. stdin is not a pipe."""
+    while not stop.wait(interval):
+        try:
+            gone = os.getppid() != ppid
+        except Exception:
+            gone = False
+        if gone:
             try:
-                p.volume = clamp(parts[1])
-                p.persist()
-            except ValueError:
+                p.close()
+            finally:
+                os._exit(0)
+
+
+def helper_main(stdin=None, parent_interval=1.0):
+    p = Player()
+    stop = threading.Event()
+    threading.Thread(target=_parent_watch, args=(p, os.getppid(), parent_interval, stop),
+                     name="sound-parent-watch", daemon=True).start()
+
+    def bye(signum, frame):
+        p.close()
+        sys.exit(0)
+
+    for name in ("SIGTERM", "SIGHUP", "SIGINT"):
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, bye)
+            except (ValueError, OSError):  # not the main thread
                 pass
-        elif c in ("key", "bulk") + SPECIAL:
-            p.play(c)
+    try:
+        sys.stdout.write("state %d %d %.2f\n" % (p.available, p.muted, p.volume))
+        sys.stdout.flush()
+        for line in (stdin or sys.stdin):
+            parts = line.split()
+            if not parts:
+                continue
+            c = parts[0]
+            if c == "quit":
+                break
+            if c == "mute" and len(parts) > 1:
+                p.set_muted(parts[1] == "1")
+            elif c == "vol" and len(parts) > 1:
+                try:
+                    p.volume = clamp(parts[1])
+                    p.persist()
+                except ValueError:
+                    pass
+            elif c in ("key", "bulk") + SPECIAL:
+                p.play(c)
+    finally:
+        stop.set()
+        p.close()
 
 
 if __name__ == "__main__":
