@@ -4,7 +4,9 @@
 #   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/shepherd2047/cuckcoding/main/install.ps1))) -Yes
 # Flags: -Yes (run winget for missing deps), -NoDeps (never touch winget)
 # Env:   CUCKCODING_HOME (data dir, default %USERPROFILE%\.cuckcoding), CUCKCODING_SRC (use this checkout),
-#        CUCKCODING_NO_PATH=1 (do not edit the persistent user PATH), CUCKCODING_NVIM (neovim binary name)
+#        CUCKCODING_NO_PATH=1 (do not edit the persistent user PATH), CUCKCODING_NVIM (neovim binary name),
+#        CUCKCODING_REF (tag, branch or commit to download, default main), CUCKCODING_TARBALL_URL (override download),
+#        CUCKCODING_SHA256 (expected sha256 of the downloaded zip, checked before extracting)
 param([switch]$Yes, [switch]$NoDeps)
 $ErrorActionPreference = 'Stop'
 function Say($m) { Write-Host "cuckcoding: $m" }
@@ -14,7 +16,9 @@ $Data = if ($env:CUCKCODING_HOME) { $env:CUCKCODING_HOME } else { Join-Path $Use
 $App  = Join-Path $Data 'app'
 $Bin  = Join-Path $Data 'bin'
 $Nvim = if ($env:CUCKCODING_NVIM) { $env:CUCKCODING_NVIM } else { 'nvim' }
-$Zip  = if ($env:CUCKCODING_TARBALL_URL) { $env:CUCKCODING_TARBALL_URL } else { 'https://github.com/shepherd2047/cuckcoding/archive/refs/heads/main.zip' }
+$Ref  = if ($env:CUCKCODING_REF) { $env:CUCKCODING_REF } else { 'main' }
+$Zip  = if ($env:CUCKCODING_TARBALL_URL) { $env:CUCKCODING_TARBALL_URL } else { "https://github.com/shepherd2047/cuckcoding/archive/$Ref.zip" }
+$WantSha = if ($env:CUCKCODING_SHA256) { $env:CUCKCODING_SHA256.Trim().ToLower() } else { '' }
 
 function Find-Python {
   # returns @{ Exe=..; Pre=@(..) } or $null. Skips the Microsoft Store stub.
@@ -63,8 +67,20 @@ if (-not $Src) {
   $Tmp = Join-Path ([IO.Path]::GetTempPath()) ("cuckcoding-" + [guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Path $Tmp | Out-Null
   Say "downloading $Zip"
+  if (-not $WantSha -and -not $env:CUCKCODING_TARBALL_URL -and $Ref -eq 'main') {
+    Say "note: this follows the moving main branch. To pin it, set CUCKCODING_REF=<tag or commit> and CUCKCODING_SHA256=<sha256 of that zip>."
+  }
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
   Invoke-WebRequest -UseBasicParsing -Uri $Zip -OutFile (Join-Path $Tmp 'src.zip')
+  if ($WantSha) {
+    $got = (Get-FileHash -Algorithm SHA256 -Path (Join-Path $Tmp 'src.zip')).Hash.ToLower()
+    if ($got -ne $WantSha) {
+      Remove-Item -Recurse -Force $Tmp -ErrorAction SilentlyContinue
+      Say "SHA-256 mismatch: expected $WantSha, got $got. Nothing was installed."
+      exit 1
+    }
+    Say "sha256 verified"
+  }
   Expand-Archive -Path (Join-Path $Tmp 'src.zip') -DestinationPath (Join-Path $Tmp 'x')
   $Src = (Get-ChildItem (Join-Path $Tmp 'x') | Select-Object -First 1).FullName
 }
@@ -72,10 +88,34 @@ if (-not (Test-Path (Join-Path $Src 'lib\cc.py'))) { Say "bad source dir: $Src";
 
 # ---- copy files + shim ---------------------------------------------------------
 New-Item -ItemType Directory -Force -Path $Data | Out-Null
-if (Test-Path $App) { Remove-Item -Recurse -Force $App }
-New-Item -ItemType Directory -Force -Path $App | Out-Null
-Copy-Item -Recurse -Force (Join-Path $Src 'lib') $App
-Copy-Item -Recurse -Force (Join-Path $Src 'bin') $App
+# Only replace a directory that is ours: it carries our marker, or (installs from before the marker
+# existed) holds nothing but our own bin and lib folders. Anything else is somebody's data.
+if (Test-Path $App) {
+  $ours = $false
+  if (Test-Path (Join-Path $App '.cuckcoding-marker')) { $ours = $true }
+  elseif ((Get-Item $App -Force).PSIsContainer) {
+    $odd = @(Get-ChildItem -Force $App | Where-Object { $_.Name -ne 'bin' -and $_.Name -ne 'lib' })
+    $ours = ($odd.Count -eq 0)
+  }
+  if (-not $ours) { Say "refusing to replace ${App}: it is not a cuckcoding app dir (no .cuckcoding-marker). Remove it yourself or set CUCKCODING_HOME."; exit 1 }
+}
+# Stage, then swap by rename, so a viewer that is running right now never sees a half-copied app dir.
+$Stage = "$App.new"
+if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
+New-Item -ItemType Directory -Force -Path $Stage | Out-Null
+Copy-Item -Recurse -Force (Join-Path $Src 'lib') $Stage
+Copy-Item -Recurse -Force (Join-Path $Src 'bin') $Stage
+[IO.File]::WriteAllText((Join-Path $Stage '.cuckcoding-marker'), "cuckcoding owns this directory`n")
+if (Test-Path $App) {
+  $Old = "$App.old"
+  if (Test-Path $Old) { Remove-Item -Recurse -Force $Old -ErrorAction SilentlyContinue }
+  try { Rename-Item -Path $App -NewName (Split-Path $Old -Leaf) }
+  catch { Say "could not replace $App (a running viewer may hold files open). Close it (press q) and re-run."; Remove-Item -Recurse -Force $Stage -ErrorAction SilentlyContinue; exit 1 }
+  Rename-Item -Path $Stage -NewName (Split-Path $App -Leaf)
+  Remove-Item -Recurse -Force $Old -ErrorAction SilentlyContinue
+} else {
+  Rename-Item -Path $Stage -NewName (Split-Path $App -Leaf)
+}
 Get-ChildItem -Recurse -Force -Directory -Filter __pycache__ $App | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 Say "installed files to $App"
 

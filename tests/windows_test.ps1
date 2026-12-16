@@ -8,7 +8,7 @@ $script:fails = 0
 function Check($name, $cond) { if ($cond) { Write-Host "  PASS $name" } else { Write-Host "  FAIL $name"; $script:fails++ } }
 $saved = @{ USERPROFILE = $env:USERPROFILE; HOME = $env:HOME }
 try {
-  Get-ChildItem Env: | Where-Object { $_.Name -like 'CUCKCODING_*' } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
+  Get-ChildItem Env: | Where-Object { $_.Name -like 'CUCKCODING_*' -or $_.Name -eq 'CLAUDE_CONFIG_DIR' } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
   $env:USERPROFILE = $T; $env:HOME = $T; $env:CUCKCODING_NO_PATH = '1'
   New-Item -ItemType Directory -Path "$T\.claude" | Out-Null
   New-Item -ItemType Directory -Path "$T\.codex\sessions" -Force | Out-Null
@@ -24,6 +24,8 @@ if sys.argv[2] == "merged":
     ours = [c for c in cmds if "cuckcoding" in c.lower()]
     assert "echo mine" in cmds and len(ours) == 1 and 'hook.py"' in ours[0], cmds
     assert d["theme"] == "dark"
+    pre = [h["command"] for g in d["hooks"].get("PreToolUse", []) for h in g["hooks"] if "cuckcoding" in h["command"].lower()]
+    assert len(pre) == 1, pre  # PreToolUse registered too (matcher *)
     print("merged ok:", ours[0])
 else:
     assert d == json.load(open(t + "/orig.json", encoding="utf-8")), d
@@ -32,12 +34,24 @@ else:
   [IO.File]::WriteAllText("$T\chk.py", $chk)
 
   Write-Host "== install (no -Yes, throwaway profile $T)"
-  & "$Root\install.ps1"
+  & "$Root\install.ps1" -NoDeps
   Check 'shim exists' (Test-Path "$T\.cuckcoding\bin\cuckcoding.cmd")
   & py -3 "$T\chk.py" $T merged; Check 'settings merged' ($LASTEXITCODE -eq 0)
-  & "$Root\install.ps1" | Out-Null
+  & "$Root\install.ps1" -NoDeps | Out-Null
   & py -3 "$T\chk.py" $T merged; Check 'idempotent re-install' ($LASTEXITCODE -eq 0)
   Check 'backup made' (Test-Path "$T\.claude\settings.json.bak-cuckcoding")
+
+  Write-Host "== refuses to replace a foreign app dir"
+  $foreign = "$T\precious"; New-Item -ItemType Directory -Path $foreign | Out-Null
+  [IO.File]::WriteAllText("$foreign\keep.txt", 'x')
+  $prevHome = $env:CUCKCODING_HOME
+  $env:CUCKCODING_HOME = $foreign; $env:CUCKCODING_SRC = $Root
+  New-Item -ItemType Directory -Path "$foreign\app" | Out-Null
+  [IO.File]::WriteAllText("$foreign\app\keep.txt", 'x')
+  & powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\install.ps1" -NoDeps | Out-Null
+  Check 'foreign app dir refused (exit 1)' ($LASTEXITCODE -eq 1)
+  Check 'foreign app dir untouched' (Test-Path "$foreign\app\keep.txt")
+  $env:CUCKCODING_HOME = $prevHome; Remove-Item Env:CUCKCODING_SRC
 
   Write-Host "== doctor via shim"
   & "$T\.cuckcoding\bin\cuckcoding.cmd" doctor
@@ -89,7 +103,8 @@ finally:
   Start-Sleep -Seconds 6
   & py -3 "$T\chk.py" $T restored; Check 'settings restored' ($LASTEXITCODE -eq 0)
   Check 'data dir gone' (-not (Test-Path "$T\.cuckcoding"))
-  Check 'backup gone' (-not (Test-Path "$T\.claude\settings.json.bak-cuckcoding"))
+  # the backup of the original settings.json may stay (settings.py keeps it); when it does it is the original
+  if (Test-Path "$T\.claude\settings.json.bak-cuckcoding") { Check 'backup is the original' ((Get-Content "$T\.claude\settings.json.bak-cuckcoding" -Raw) -eq (Get-Content "$T\orig.json" -Raw)) }
 } finally {
   $env:USERPROFILE = $saved.USERPROFILE; $env:HOME = $saved.HOME
   Remove-Item -Recurse -Force $T -ErrorAction SilentlyContinue

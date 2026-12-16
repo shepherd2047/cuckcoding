@@ -47,8 +47,11 @@ The full path works even if your app was open before installation. For the short
 
 You need **Python 3.7+** with no extra packages. Neovim 0.9+ is optional. Without it, cuckcoding uses its built-in Python viewer.
 
-- On macOS and Linux, `--yes` lets the installer try to install Neovim. Use `--no-deps` to skip the package manager. Linux support is less tested.
+- On macOS and Linux, `--yes` lets the installer try to install Neovim. Use `--no-deps` to skip the package manager; it then never runs brew, apt, dnf, pacman or sudo. Linux support is less tested.
 - On Windows, the installer prints `winget` commands for missing dependencies. To let it run them, use `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/shepherd2047/cuckcoding/main/install.ps1))) -Yes`.
+
+- Re-running the installer is safe, also while a viewer is open. It swaps the app folder in one step and refuses to replace a folder that does not carry cuckcoding's `.cuckcoding-marker` file.
+- **Pin what you install.** The one-liners follow the moving `main` branch. To install a fixed version, set `CUCKCODING_REF` to a tag or commit, and `CUCKCODING_SHA256` to the SHA-256 of that archive. The installer checks the hash before it unpacks anything and stops on a mismatch. `CUCKCODING_TARBALL_URL` replaces the download address entirely. Example: `curl -fsSL https://raw.githubusercontent.com/shepherd2047/cuckcoding/<ref>/install.sh | CUCKCODING_REF=<ref> CUCKCODING_SHA256=<sha256> sh -s -- --yes`. The PowerShell installer reads the same variables. There are no tagged releases yet, so use a commit hash.
 
 </details>
 
@@ -64,7 +67,10 @@ You need **Python 3.7+** with no extra packages. Neovim 0.9+ is optional. Withou
 | Use the built-in Python viewer | `cuckcoding --plain` |
 | Start with the key clicks muted | `cuckcoding --mute` |
 | Open a separate terminal window | `cuckcoding open` |
-| Check the installation | `cuckcoding doctor` |
+| Check the installation (runs a live self-test) | `cuckcoding doctor` |
+| Empty the logs and caches | `cuckcoding clear` |
+
+Only one viewer runs per data folder. A second `cuckcoding` there says so and exits. The background watcher starts with the viewer and stops by itself when no viewer has run for 10 minutes (`CUCKCODING_WATCHER_IDLE`, in seconds, changes that).
 
 Click inside the viewer. Press `m` to mute or unmute, `+` / `-` to adjust the volume, and `q` to quit.
 
@@ -72,8 +78,10 @@ The viewer plays [recorded keystrokes](lib/cuckcoding/sounds/CREDITS.md) in shor
 
 ## What shows up
 
+Every tool call is shown. File edits (Write, Edit, NotebookEdit) are typed out with the key sounds. Everything else (reads, searches, Bash, web, subagent starts) appears as a quiet one-line activity entry without sound, labelled `main` or with the subagent’s name. Edits made by a shell command or found by the Git watcher are shown too, silently.
+
 - **Codex** — The viewer follows local sessions in `~/.codex/sessions/` and picks up `apply_patch` edits. A shell command such as `sed -i` can change files without recording a patch.
-- **Claude Code** — The installer backs up `~/.claude/settings.json` and merges hooks for file edits and Bash commands. The watcher also follows subagent transcripts. Restart Claude Code if the hooks haven’t loaded.
+- **Claude Code** — The installer backs up `~/.claude/settings.json` and merges hooks with the matcher `*` for `PreToolUse` and `PostToolUse`, so every tool call is seen, in the main session and in subagents. Older, narrower cuckcoding entries are replaced. The watcher also follows subagent transcripts. Restart Claude Code if the hooks haven’t loaded. If a hook ever fails, it still exits quietly and writes the error to `~/.cuckcoding/hook-errors.log`. On Windows, Claude Code runs hook commands through Git Bash, which it needs anyway.
 - **Other agents and shell edits** — Run `cuckcoding watch-git .` in a second terminal at the root of your Git repo. Leave both terminals open. This checks the working tree about once a second and can also pick up your own edits.
 
 <details>
@@ -83,7 +91,7 @@ Claude Code’s Bash hooks compare the project before and after each command. Th
 
 The viewer reads edit events from `~/.cuckcoding/events.jsonl`. The colorized diff goes to `edits.log` in the same directory. On Windows the default directory is `%USERPROFILE%\.cuckcoding`. These files can contain paths and source code from multiple sessions. Check what’s visible before sharing your screen or logs.
 
-`cuckcoding clear` empties the active logs. Rotated `.1` copies remain. Run `cuckcoding uninstall` to remove cuckcoding’s hooks, launcher and local data.
+`cuckcoding clear` empties the active logs and also removes the caches (rotated `.1` copies, shell snapshots and cached file contents). Run `cuckcoding uninstall` to remove cuckcoding’s hooks, launcher and local data.
 
 Override paths with `CUCKCODING_HOME`, `CUCKCODING_EVENTS`, `CUCKCODING_LOG`, `CUCKCODING_CLAUDE_DIR`, `CUCKCODING_CODEX_DIR` and `CUCKCODING_NVIM`. Set `CUCKCODING_SPEED` to change the playback speed.
 
@@ -91,6 +99,6 @@ Override paths with `CUCKCODING_HOME`, `CUCKCODING_EVENTS`, `CUCKCODING_LOG`, `C
 
 ## Tests
 
-Run `sh tests/run.sh` on macOS or Linux, or `powershell -NoProfile -ExecutionPolicy Bypass -File tests\windows_test.ps1` on Windows. The install and uninstall tests use a temporary profile.
+Run `sh tests/run.sh` on macOS or Linux, or `powershell -NoProfile -ExecutionPolicy Bypass -File tests\windows_test.ps1` on Windows. The install and uninstall tests use a temporary profile and put failing stand-ins for brew, apt, dnf, pacman, sudo and winget first on PATH, so no test can install anything. GitHub Actions runs both on Ubuntu, macOS and Windows.
 
 [MIT License](LICENSE).

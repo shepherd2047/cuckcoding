@@ -4,6 +4,8 @@
 # Flags: --yes (never prompt, install missing Neovim), --no-deps (never touch package managers), --help
 # Env:   CUCKCODING_HOME (data dir, default ~/.cuckcoding)  CUCKCODING_BIN_DIR (default ~/.local/bin)
 #        CUCKCODING_SRC (use this checkout)  CUCKCODING_TARBALL_URL (override download)
+#        CUCKCODING_REF (tag, branch or commit to download, default main)
+#        CUCKCODING_SHA256 (expected sha256 of the downloaded tarball; checked before extracting)
 #        CUCKCODING_NVIM (neovim binary name)
 set -eu
 
@@ -18,7 +20,7 @@ for a in "$@"; do
     -y|--yes) YES=1 ;;
     --no-deps) NODEPS=1 ;;
     -h|--help)
-      if [ -f "$0" ]; then sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+      if [ -f "$0" ]; then sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
       else echo "usage: install.sh [--yes] [--no-deps]"; fi
       exit 0 ;;
     *) echo "install.sh: unknown flag $a" >&2; exit 2 ;;
@@ -29,7 +31,9 @@ DATA="${CUCKCODING_HOME:-$HOME/.cuckcoding}"
 APP="${CUCKCODING_APP:-$DATA/app}"
 BINDIR="${CUCKCODING_BIN_DIR:-$HOME/.local/bin}"
 NVIM="${CUCKCODING_NVIM:-nvim}"
-TARBALL="${CUCKCODING_TARBALL_URL:-https://github.com/shepherd2047/cuckcoding/archive/refs/heads/main.tar.gz}"
+REF="${CUCKCODING_REF:-main}"
+TARBALL="${CUCKCODING_TARBALL_URL:-https://github.com/shepherd2047/cuckcoding/archive/$REF.tar.gz}"
+WANT_SHA="${CUCKCODING_SHA256:-}"
 
 # ---- python3 -----------------------------------------------------------
 if ! command -v python3 >/dev/null 2>&1; then
@@ -101,9 +105,22 @@ if [ -z "$SRC" ]; then
   TMP=$(mktemp -d)
   trap 'rm -rf "$TMP"' EXIT
   say "downloading $TARBALL"
+  if [ -z "$WANT_SHA" ] && [ -z "${CUCKCODING_TARBALL_URL:-}" ] && [ "$REF" = "main" ]; then
+    say "note: this follows the moving main branch. To pin it, set CUCKCODING_REF=<tag or commit> and CUCKCODING_SHA256=<sha256 of that tarball>."
+  fi
   if command -v curl >/dev/null 2>&1; then curl -fsSL "$TARBALL" -o "$TMP/src.tgz"
   elif command -v wget >/dev/null 2>&1; then wget -q "$TARBALL" -O "$TMP/src.tgz"
   else say "need curl or wget to download"; exit 1; fi
+  if [ -n "$WANT_SHA" ]; then
+    GOT=$(python3 -I -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$TMP/src.tgz") \
+      || { say "could not hash the download"; exit 1; }
+    WANT_LC=$(printf '%s' "$WANT_SHA" | tr 'A-F' 'a-f')
+    if [ "$GOT" != "$WANT_LC" ]; then
+      say "SHA-256 mismatch: expected $WANT_LC, got $GOT. Nothing was installed."
+      exit 1
+    fi
+    say "sha256 verified"
+  fi
   mkdir "$TMP/x" && tar -xzf "$TMP/src.tgz" -C "$TMP/x" --strip-components=1
   SRC="$TMP/x"
 fi
@@ -112,20 +129,42 @@ fi
 # ---- copy files ------------------------------------------------------------
 mkdir -p "$DATA"
 chmod 700 "$DATA" 2>/dev/null || true
+# Only replace a directory that is ours: it carries our marker, or (installs from before the marker
+# existed) holds nothing but our own bin/ and lib/ folders. Anything else is somebody's data.
 if [ -e "$APP" ]; then
-  # only replace a directory that is ours: it has our marker, or is the default app dir name
-  if [ -f "$APP/.cuckcoding-marker" ] || { [ "$(basename "$APP")" = "app" ] && [ "$APP" != "$HOME" ] && [ "$APP" != "/" ]; }; then
-    rm -rf "$APP"
-  else
+  OURSAPP=0
+  if [ -d "$APP" ] && [ ! -L "$APP" ]; then
+    if [ -f "$APP/.cuckcoding-marker" ]; then OURSAPP=1
+    else
+      OURSAPP=1
+      for e in "$APP"/* "$APP"/.[!.]* "$APP"/..?*; do
+        [ -e "$e" ] || [ -L "$e" ] || continue
+        case "$(basename "$e")" in bin|lib) ;; *) OURSAPP=0 ;; esac
+      done
+    fi
+  fi
+  if [ "$OURSAPP" != 1 ] || [ "$APP" = "$HOME" ] || [ "$APP" = "/" ]; then
     say "refusing to replace $APP: it is not a cuckcoding app dir (no .cuckcoding-marker). Remove it yourself or set CUCKCODING_APP."
     exit 1
   fi
 fi
-mkdir -p "$APP"
-cp -R "$SRC/bin" "$SRC/lib" "$APP/"
-printf 'cuckcoding owns this directory\n' > "$APP/.cuckcoding-marker"
-find "$APP" -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null || true
-chmod +x "$APP/bin/cuckcoding"
+# Stage next to the target and swap by rename, so a viewer or hook that is running right now never sees
+# a half-copied app dir.
+mkdir -p "$(dirname "$APP")"
+STAGE="$APP.new.$$"
+rm -rf "$STAGE"
+mkdir -p "$STAGE"
+cp -R "$SRC/bin" "$SRC/lib" "$STAGE/"
+printf 'cuckcoding owns this directory\n' > "$STAGE/.cuckcoding-marker"
+find "$STAGE" -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null || true
+chmod +x "$STAGE/bin/cuckcoding"
+if [ -e "$APP" ]; then
+  OLD="$APP.old.$$"
+  mv "$APP" "$OLD"
+  if mv "$STAGE" "$APP"; then rm -rf "$OLD"; else mv "$OLD" "$APP"; rm -rf "$STAGE"; say "could not move the new app dir into place"; exit 1; fi
+else
+  mv "$STAGE" "$APP"
+fi
 say "installed files to $APP"
 
 # ---- put on PATH -----------------------------------------------------------

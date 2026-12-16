@@ -8,12 +8,36 @@ import unittest
 from helpers import Sandbox, ROOT, SH, run_hook_command, symlink_or_skip
 
 
+PKG_MANAGERS = ("brew", "apt-get", "dnf", "pacman", "sudo", "winget")
+
+
 class SafetyBase(Sandbox):
     def setUp(self):
         Sandbox.setUp(self)
         self.cdir = os.path.join(self.home, ".claude")
         os.makedirs(self.cdir)
         self.sf = os.path.join(self.cdir, "settings.json")
+        # Hermetic about package managers (M-16): stub brew/apt-get/dnf/pacman/sudo/winget first on PATH;
+        # each records its call and fails. tearDown fails the test if any was called.
+        self.stubdir = os.path.join(self.tmp, "stubs")
+        self.stublog = os.path.join(self.tmp, "stub-calls.log")
+        os.makedirs(self.stubdir)
+        open(self.stublog, "w").close()
+        if os.name != "nt":
+            for name in PKG_MANAGERS:
+                p = os.path.join(self.stubdir, name)
+                with open(p, "w") as f:
+                    f.write('#!/bin/sh\necho "%s $*" >> "%s"\nexit 1\n' % (name, self.stublog))
+                os.chmod(p, 0o755)
+        os.environ["PATH"] = self.stubdir + os.pathsep + os.environ.get("PATH", "")
+        os.environ["CUCKCODING_HOME"] = self.data
+        os.environ["CLAUDE_CONFIG_DIR"] = self.cdir
+
+    def tearDown(self):
+        with open(self.stublog) as f:
+            calls = f.read()
+        Sandbox.tearDown(self)
+        self.assertEqual(calls, "", "a package manager was called: " + calls)
 
     def write(self, text, mode="w"):
         with open(self.sf, mode) as f:
@@ -213,6 +237,35 @@ class RemovalGuards(SafetyBase):
                            capture_output=True, timeout=60)
         self.assertFalse(os.path.exists(os.path.join(self.home, ".cuckcoding", "app")))
         self.assertNotEqual(r.returncode, 0)
+
+    def test_install_sh_refuses_unmarked_dir_named_app(self):
+        # L-3: a directory merely named "app" is not ours
+        proj = os.path.join(self.home, "project", "app")
+        os.makedirs(proj)
+        open(os.path.join(proj, "keep.txt"), "w").write("x")
+        env = dict(os.environ, CUCKCODING_APP=proj, CUCKCODING_SRC=ROOT, CUCKCODING_BIN_DIR=os.path.join(self.home, "b"))
+        r = subprocess.run([SH, os.path.join(ROOT, "install.sh"), "--yes", "--no-deps"], env=env,
+                           capture_output=True, timeout=120)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(b"refusing to replace", r.stdout)
+        self.assertTrue(os.path.exists(os.path.join(proj, "keep.txt")))
+
+    @unittest.skipIf(os.name == "nt", "needs tar and file:// through curl")
+    def test_install_sh_sha256_pin(self):
+        import shutil
+        if not shutil.which("curl") or not shutil.which("tar"):
+            self.skipTest("curl and tar needed")
+        tgz = os.path.join(self.home, "src.tgz")
+        subprocess.run(["tar", "-czf", tgz, "-C", ROOT, "bin", "lib"], check=True, timeout=60)
+        with open(os.path.join(ROOT, "install.sh"), "rb") as f:
+            script = f.read()
+        env = dict(os.environ, CUCKCODING_TARBALL_URL="file://" + tgz, CUCKCODING_SHA256="0" * 64,
+                   CUCKCODING_BIN_DIR=os.path.join(self.home, "b"))
+        r = subprocess.run([SH, "-s", "--", "--yes", "--no-deps"], input=script, cwd=self.home, env=env,
+                           capture_output=True, timeout=60)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(b"SHA-256 mismatch", r.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.data, "app")))
 
     def test_install_sh_keeps_foreign_binary(self):
         b = os.path.join(self.home, "b")
