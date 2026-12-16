@@ -548,7 +548,7 @@ def main(argv):
         from . import viewer
         return viewer.typing([])
     if argv[0] in ("-h", "--help", "help"):
-        print("usage: cuckcoding [--replay N | open | demo | --no-demo | --plain | --mute | diff [--replay N] | clear | stop | doctor | uninstall | watch-git DIR | version]")
+        print("usage: cuckcoding [--replay N | open | demo | --no-demo | --plain | --mute | diff [--replay N] | clear | stop | doctor | update [--check] [--ref REF] | uninstall | watch-git DIR | version]")
         return 0
     c, rest = argv[0], argv[1:]
     if c in ("prepare-codex-panel-demo", "_launch-codex-panel-demo"):
@@ -596,6 +596,9 @@ def main(argv):
         return cmd_clear()
     if c == "doctor":
         return cmd_doctor()
+    if c == "update":
+        from . import update
+        return update.main(rest)
     if c == "uninstall":
         return cmd_uninstall()
     if c == "setup":

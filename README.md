@@ -69,6 +69,9 @@ You need **Python 3.7+** with no extra packages. Neovim 0.9+ is optional. Withou
 | Open a separate terminal window | `cuckcoding open` |
 | Check the installation (runs a live self-test) | `cuckcoding doctor` |
 | Empty the logs and caches | `cuckcoding clear` |
+| Update to the latest version (`--check` only compares, `--ref TAG` picks a tag, branch or commit) | `cuckcoding update` |
+
+`cuckcoding update` downloads the source again, checks it (`CUCKCODING_SHA256` works as in the installer) and runs its installer without touching any package manager. Your data and settings stay. Open viewers keep running the old code until you press `q` and start them again.
 
 Only one viewer runs per data folder. A second `cuckcoding` there says so and exits. The background watcher starts with the viewer and stops by itself when no viewer has run for 10 minutes (`CUCKCODING_WATCHER_IDLE`, in seconds, changes that).
 

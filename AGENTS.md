@@ -37,10 +37,14 @@ cuckcoding lets the human watch your edits replayed as typing in Neovim. Install
 - Do not run the viewer (`cuckcoding`, `cuckcoding diff`) in your own shell: it is interactive and never exits. Start it in the app's terminal panel (step 4). Never run `cuckcoding open` unless the user explicitly asks for a separate window; the installers never open one.
 - Do not edit `settings.json` by hand; the installer merges it safely.
 
+## Update
+
+`cuckcoding update` re-installs from the published source (same `CUCKCODING_REF`, `CUCKCODING_TARBALL_URL`, `CUCKCODING_SHA256` as the installer; `--ref REF` picks a branch, tag or commit; never runs a package manager). `cuckcoding update --check` only reports whether a newer build exists. Tell the user to restart open viewers (press q, start again) and Claude Code if hooks changed.
+
 ## Uninstall
 
 `cuckcoding uninstall`.
 
 ## Repo map
 
-`bin/cuckcoding` CLI (`open`, `demo`, `--no-demo`, `--plain`), `lib/cuckcoding/plain.py` Python viewer (no Neovim), `lib/typing.lua` Neovim UI, `lib/hook.py` Claude hook (`shellwatch.py`: Bash pre/post snapshots), `install.ps1` Windows installer, `lib/cuckcoding/` adapters (python stdlib), `tests/run.sh` tests (hermetic: failing stubs for brew/apt/dnf/pacman/sudo/winget are put first on PATH), `.github/workflows/test.yml` CI.
+`bin/cuckcoding` CLI (`open`, `demo`, `--no-demo`, `--plain`), `lib/cuckcoding/update.py` the update command, `lib/cuckcoding/plain.py` Python viewer (no Neovim), `lib/typing.lua` Neovim UI, `lib/hook.py` Claude hook (`shellwatch.py`: Bash pre/post snapshots), `install.ps1` Windows installer, `lib/cuckcoding/` adapters (python stdlib), `tests/run.sh` tests (hermetic: failing stubs for brew/apt/dnf/pacman/sudo/winget are put first on PATH), `.github/workflows/test.yml` CI.
