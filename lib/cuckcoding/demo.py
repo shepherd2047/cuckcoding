@@ -33,12 +33,13 @@ def build(dirpath, now=None):
     now = time.time() if now is None else now
     path = os.path.join(dirpath, "hello.py")
     text = HELLO_WRITE
-    events = [{"ts": now, "agent": AGENT, "tool": "Write", "file": path, "content": text}]
+    events = [{"ts": now, "kind": "edit", "quiet": False, "agent": AGENT, "tool": "Write", "file": path,
+               "content": text}]
     for i, (old, new) in enumerate(EDITS, 1):
         assert text.count(old) == 1, old
         text = text.replace(old, new)
         # The file on disk already says "Mu". Replay each edit against its own snapshot.
-        events.append({"ts": now + i, "agent": AGENT, "tool": "Edit", "file": path,
+        events.append({"ts": now + i, "kind": "edit", "quiet": False, "agent": AGENT, "tool": "Edit", "file": path,
                        "old": old, "new": new, "replace_all": False, "after": text})
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)
@@ -49,7 +50,7 @@ def prepare():
     """Create the temp dir (always one we made ourselves), files and events file. Returns (dir, events_path)."""
     d = os.path.join(tempfile.gettempdir(), "cuckcoding-demo")
     try:
-        os.makedirs(d)
+        os.makedirs(d, mode=0o700)
     except OSError:
         d = tempfile.mkdtemp(prefix="cuckcoding-demo-")
     events, _ = build(d)

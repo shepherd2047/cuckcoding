@@ -149,7 +149,35 @@ def colorize(line):
 
 
 def strip_ansi(s):
+    """Visible text of a frame line (our own color codes removed); tests use it to measure what the user sees."""
     return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", s)
+
+
+def lf(s):
+    return s.replace("\r\n", "\n") if isinstance(s, str) else s
+
+
+SKIP_OVER = 30   # more queued edits than this: skip ahead
+QUEUE_CAP = 200  # after collapsing per file, never keep more than this many
+MAX_READ = 8 * 1024 * 1024
+
+
+def read_local_text(path):
+    """Text of a regular LOCAL file, else None. Event paths come from agent records: no UNC / device paths,
+    nothing that is not a regular file (a FIFO would block the viewer), nothing huge."""
+    try:
+        if not isinstance(path, str) or not path or "\0" in path:
+            return None
+        if path.startswith(("\\\\", "//")):
+            return None
+        import stat
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_READ:
+            return None
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return lf(f.read())
+    except (OSError, ValueError):
+        return None
 
 
 def short_path(p):
@@ -190,6 +218,11 @@ class Viewer:
         self.mark = None  # (start, end, style)
         self.cur = ("", "", "")
         self.queue = []
+        self.acts = []     # quiet activity lines (Read/Grep/Bash/...): shown in the header and, when idle, as a log
+        self.act_t = 0.0
+        self.skipped = 0   # edits skipped when the queue got long
+        self.notice = ""
+        self.notice_t = 0.0
         self.idle = True
         self.shown_file = None
         self.last_frame = []
@@ -213,8 +246,10 @@ class Viewer:
         if k and self.sound and self.sound.handle_key(k):
             self.draw()
 
+    silent = False
+
     def click(self, name="key"):
-        if self.sound:
+        if self.sound and not self.silent:
             self.sound.play(name)
 
     # -- rendering
@@ -225,13 +260,23 @@ class Viewer:
         rows = []  # list of (visual line string)
         head = header_text(*self.cur, len(self.queue), w)
         mark = self.sound.status() if self.sound else ""
+        if self.notice and time.monotonic() - self.notice_t < 10 and w >= 40:  # "skipped N" wins over a long path
+            tail = "  | " + self.notice
+            room = w - 1 - (len(mark) + 3 if mark and w >= 30 else 0)
+            head = head[: max(0, room - len(tail))] + tail
         if mark and w >= 30:
             head = head[: w - 1 - len(mark) - 3].ljust(w - 1 - len(mark) - 1) + mark
+        if self.acts and time.monotonic() - self.act_t < 8 and w >= 40:
+            room = w - 1 - len(head) - len(mark) - 6
+            if room > 12:
+                head += "  | " + self.acts[-1][:room]
         head = head[: w - 1]
         out = [C_HEAD + head.ljust(w - 1) + RESET]
         body_h = h - 1
         if self.idle:
             msg = self.idle_msg
+            if self.acts and time.monotonic() - self.act_t < 8:
+                return out + [C_IDLE + l[: w - 1] + RESET for l in self.acts[-body_h:]]
             lines = [""] * max(0, body_h // 2 - 1) + [C_IDLE + msg + RESET]
             return out + [l for l in lines][:body_h]
         text = self.text
@@ -265,13 +310,18 @@ class Viewer:
                 cells.append(row)
                 row, rw = [], 0
                 continue
-            cw = cwidth(ch)
+            disp = "    " if ch == "\t" else ch
+            if ch != "\t" and len(ch) == 1 and (ch < " " or "\x7f" <= ch <= "\x9f" or "\u202a" <= ch <= "\u202e"
+                                 or "\u2066" <= ch <= "\u2069"):
+                disp = common.sanitize(ch, keep="")  # visible `\x1b`, never the raw control character
+                cw = len(disp)
+            else:
+                cw = cwidth(ch)
             if rw + cw > w - 1:
                 cells.append(row)
                 row, rw = [], 0
                 if self.show_cursor and idx == self.pos:
                     cursor_at = (len(cells), 0)
-            disp = "    " if ch == "\t" else ch
             pre = style.get(idx) or col[idx]
             if self.show_cursor and idx == self.pos:
                 pre = C_CUR
@@ -375,18 +425,18 @@ class Viewer:
         self.show_text("", ev.get("file"))
         self.draw()
         self.sleep(300)
-        self.type_text(ev.get("content") or "")
+        self.type_text(lf(ev.get("content") or ""))
         self.show_cursor = False
         self.draw()
 
     def do_edit(self, ev):
-        old, new = ev.get("old") or "", ev.get("new") or ""
+        old, new = lf(ev.get("old") or ""), lf(ev.get("new") or "")
         disk = ev.get("after")
-        if not isinstance(disk, str):
-            try:
-                with open(ev["file"], encoding="utf-8", errors="replace") as f:
-                    disk = f.read()
-            except OSError:
+        if isinstance(disk, str):
+            disk = lf(disk)
+        else:
+            disk = read_local_text(ev["file"])
+            if disk is None:
                 return
         before = pos = None
         if new and not ev.get("replace_all") and old and new in disk:
@@ -425,21 +475,71 @@ class Viewer:
         self.show_cursor = False
         self.draw()
         if ev.get("replace_all"):
-            try:
-                with open(ev["file"], encoding="utf-8", errors="replace") as f:
-                    final = f.read()
-                if final != self.text:
-                    self.text = final
-                    self.draw()
-            except OSError:
-                pass
+            final = read_local_text(ev["file"])
+            if final is not None and final != self.text:
+                self.text = final
+                self.draw()
+
+    def do_jump(self, ev):
+        """Skipped edits of one file: show its final state at once (silent)."""
+        text = read_local_text(ev.get("file"))
+        if text is None:
+            return
+        self.show_text(text, ev["file"])
+        self.draw()
+        self.sleep(300)
+
+    def activity(self, ev):
+        """Quiet activity: one compact line, no typing, no sound."""
+        line = "%s  %s  %s  %s" % (time.strftime("%H:%M:%S", time.localtime(ev.get("ts") or time.time())),
+                                  ev.get("agent") or "?", ev.get("tool") or "?", ev.get("summary") or "")
+        self.acts.append(common.sanitize(line, keep=""))
+        del self.acts[:-200]
+        self.act_t = time.monotonic()
+        self.idle_msg = self.default_idle
+        self.draw()
+
+    def skip_ahead(self):
+        """Long queue: edits of the same file collapse to one "show the final state" step; returns how many
+        queued edits were skipped (also shown in the header for a few seconds)."""
+        counts = {}
+        for ev in self.queue:
+            counts[str(ev.get("file"))] = counts.get(str(ev.get("file")), 0) + 1
+        seen, out, skipped = {}, [], 0
+        for ev in self.queue:
+            k = str(ev.get("file"))
+            seen[k] = seen.get(k, 0) + 1
+            if seen[k] < counts[k]:
+                skipped += 1
+            elif counts[k] > 1:
+                out.append(dict(ev, tool="Jump", quiet=True))
+            else:
+                out.append(ev)
+        if len(out) > QUEUE_CAP:
+            skipped += len(out) - QUEUE_CAP
+            out = out[-QUEUE_CAP:]
+        self.queue = out
+        if skipped:
+            self.skipped += skipped
+            self.notice = "skipped %d" % self.skipped
+            self.notice_t = time.monotonic()
+        return skipped
 
     def process(self, ev):
-        self.cur = (ev.get("agent") or "?", ev.get("file") or "", ev.get("tool") or "")
+        if ev.get("kind") == "activity":
+            return self.activity(ev)
+        self.cur = tuple(common.sanitize(ev.get(k) or d, keep="") for k, d in (("agent", "?"), ("file", ""), ("tool", "")))
         self.idle_msg = self.default_idle
+        src = str(ev.get("source") or "")
+        # sound only for a real, non-quiet edit; never for quiet / shell-derived / git-derived / skipped ones
+        self.silent = not (ev.get("kind") == "edit" and not ev.get("quiet")) or "bash" in src or src == "git"
         try:
-            if ev.get("tool") == "Write":
+            if ev.get("tool") == "Jump":
+                self.do_jump(ev)
+            elif ev.get("tool") == "Write":
                 self.do_write(ev)
+            elif ev.get("tool") == "NotebookEdit":
+                self.do_write(dict(ev, content=ev.get("new_source") or ""))
             else:
                 self.do_edit(ev)
         except Quit:
@@ -456,7 +556,7 @@ class Viewer:
 
 
 def run(events_path=None, replay=None, banner=None, until_idle=False, speed=None, out=None, size=None,
-        getkey=None, sleep=None, rng=None, sound=None):
+        getkey=None, sleep=None, rng=None, sound=None, tick=None, tick_every=10.0):
     """Main loop. Returns the viewer (tests inspect .text). until_idle: stop once the queue is drained."""
     if speed is None:
         try:
@@ -473,9 +573,16 @@ def run(events_path=None, replay=None, banner=None, until_idle=False, speed=None
     partial = ""
     last_act = time.monotonic()
     v.show_idle()
+    last_tick = time.monotonic()
     try:
         while True:
             v.check_keys()
+            if tick and time.monotonic() - last_tick >= tick_every:
+                last_tick = time.monotonic()
+                try:
+                    tick()  # e.g. bring a crashed watcher back
+                except Exception:
+                    pass
             try:
                 size_now = os.path.getsize(path)
             except OSError:
@@ -494,8 +601,16 @@ def run(events_path=None, replay=None, banner=None, until_idle=False, speed=None
                         ev = json.loads(l)
                     except ValueError:
                         continue
-                    if isinstance(ev, dict) and ev.get("file") and ev.get("tool") and (cutoff is None or (ev.get("ts") or 0) >= cutoff):
+                    if not isinstance(ev, dict) or (cutoff is not None and (ev.get("ts") or 0) < cutoff):
+                        continue
+                    if ev.get("kind") == "activity":
+                        if isinstance(ev.get("tool"), str) and ev["tool"]:
+                            v.activity(ev)
+                            last_act = time.monotonic()
+                    elif isinstance(ev.get("file"), str) and ev["file"] and isinstance(ev.get("tool"), str):
                         v.queue.append(ev)
+            if len(v.queue) > SKIP_OVER:
+                v.skip_ahead()
             if v.queue:
                 ev = v.queue.pop(0)
                 v.process(ev)
@@ -563,7 +678,7 @@ class Keys:
         return None
 
 
-def run_terminal(events_path=None, replay=None, banner=None, until_idle=False):
+def run_terminal(events_path=None, replay=None, banner=None, until_idle=False, tick=None):
     """Run on the real terminal (alt screen, hidden cursor). Returns True if the user did NOT quit early."""
     enable_vt()
     w = sys.stdout.write
@@ -579,7 +694,7 @@ def run_terminal(events_path=None, replay=None, banner=None, until_idle=False):
             if not os.environ.get("CUCKCODING_NO_SOUND"):
                 from . import sound
                 snd = sound.Player()
-            v = run(events_path, replay, banner, until_idle, out=out, getkey=keys, sound=snd)
+            v = run(events_path, replay, banner, until_idle, out=out, getkey=keys, sound=snd, tick=tick)
             quit_early = getattr(v, "quit", False)
     except KeyboardInterrupt:
         quit_early = True

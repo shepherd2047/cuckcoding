@@ -44,6 +44,23 @@ local function dbg(msg)
   if f then f:write(os.date("%H:%M:%S ") .. msg .. "\n"); f:close() end
 end
 
+-- agent text (paths, labels, summaries) must never reach the UI raw: control characters, C1 controls and bidi
+-- overrides become visible text. One-liners only (newlines too).
+local function san(s)
+  s = tostring(s == nil and "" or s)
+  s = s:gsub("%c", function(c) return string.format("\\x%02x", c:byte()) end)
+  s = s:gsub("\194([\128-\159])", function(c) return string.format("\\x%02x", c:byte()) end)
+  s = s:gsub("\226\128([\170-\174])", function(c) return string.format("\\u%04x", 0x2000 + c:byte() - 128) end)
+  s = s:gsub("\226\129([\166-\169])", function(c) return string.format("\\u%04x", 0x2040 + c:byte() - 128) end)
+  return s
+end
+
+-- a short visible message (errors, "skipped N"); shown in the winbar for a few seconds
+local notice, notice_t = "", 0
+local function set_notice(msg)
+  notice, notice_t = san(msg), uv.hrtime()
+end
+
 math.randomseed(os.time() + (uv.hrtime() % 100000))
 
 vim.api.nvim_set_hl(0, "LtDel", { bg = "#6b1d1d", fg = "#ffb4b4" })
@@ -95,8 +112,10 @@ local function snd_send(line)
   if snd.stdin then pcall(function() snd.stdin:write(line .. "\n") end) end
 end
 
+local silent_now = false -- true while a quiet / bash-derived / git-derived event is shown: those never make sound
+
 local function click(name)
-  if not snd.on or snd.muted then return end
+  if not snd.on or snd.muted or silent_now then return end
   local now = uv.hrtime()
   -- Coalesce redraws, leaving accents and phrase timing to the sound helper.
   if now - snd.last < 12e6 then return end
@@ -126,9 +145,11 @@ vim.keymap.set("n", "=", function() snd_vol(0.1) end, { silent = true })
 
 -- state ----------------------------------------------------------------
 local queue = {}
+local act_log, last_act, last_act_t = {}, "", 0 -- quiet activity lines (Read/Grep/Bash/...): log + winbar only
 local cur = { agent = "", file = "", tool = "" }
 local last_activity = uv.hrtime()
 local showing_idle = false
+local showing_log = false
 
 local function short(p)
   local q = p:gsub("\\", "/")
@@ -139,16 +160,28 @@ end
 function winbar()
   local s
   local w = vim.api.nvim_win_get_width(win)
-  if cur.file == "" then
+  local c_agent, c_file, c_tool = san(cur.agent), san(cur.file), san(cur.tool)
+  if c_file == "" then
     s = w < 50 and " cuckcoding" or ("  cuckcoding  (" .. #queue .. " queued)")
   elseif w < 70 then -- narrow panel: short header
-    local base = cur.file:gsub("\\", "/"):match("([^/]+)$") or cur.file
-    local ag = cur.agent
-    if #ag > 14 then ag = ag:sub(1, 13) .. "…" end
-    s = string.format(" %s %s %s", ag, base, cur.tool)
+    local base = c_file:gsub("\\", "/"):match("([^/]+)$") or c_file
+    local ag = c_agent
+    if vim.fn.strchars(ag) > 14 then ag = vim.fn.strcharpart(ag, 0, 13) .. "…" end
+    s = string.format(" %s %s %s", ag, base, c_tool)
     if #queue > 0 and w >= 56 then s = s .. " +" .. #queue end
   else
-    s = string.format("  %s   %s   %s   (%d queued)", cur.agent, short(cur.file), cur.tool, #queue)
+    s = string.format("  %s   %s   %s   (%d queued)", c_agent, short(c_file), c_tool, #queue)
+  end
+  if notice ~= "" then
+    if (uv.hrtime() - notice_t) < 10e9 then s = s .. "  │ " .. notice else notice = "" end
+  end
+  if last_act ~= "" and (uv.hrtime() - last_act_t) < 8e9 and w >= 40 then
+    local room = w - vim.fn.strdisplaywidth(s) - 8
+    if room > 12 then
+      local a = san(last_act)
+      if vim.fn.strdisplaywidth(a) > room then a = vim.fn.strcharpart(a, 0, room - 1) .. "…" end
+      s = s .. "  │ " .. a
+    end
   end
   s = s:gsub("%%", "%%%%")
   local mark = snd_mark()
@@ -167,6 +200,11 @@ local function lf(s)
 end
 
 local function read_file(p)
+  -- event paths come from agent records: only regular LOCAL files (no UNC / device paths, no FIFOs)
+  if type(p) ~= "string" or p == "" or p:find("\0", 1, true) then return nil end
+  if p:sub(1, 2) == "\\\\" or p:sub(1, 2) == "//" then return nil end
+  local st = uv.fs_stat(p)
+  if not st or st.type ~= "file" or st.size > 8 * 1024 * 1024 then return nil end
   local f = io.open(p, "rb")
   if not f then return nil end
   local d = f:read("*a"); f:close()
@@ -181,6 +219,7 @@ end
 
 local function idle_screen()
   showing_idle = true
+  showing_log = false
   shown_file = nil
   cur = { agent = "", file = "", tool = "" }
   vim.bo[buf].filetype = ""
@@ -204,6 +243,7 @@ local shown_file = nil -- file whose text is on screen (so a later edit can buil
 
 local function show_text(text, path)
   showing_idle = false
+  showing_log = false
   shown_file = path
   vim.wo[win].number = true
   vim.wo[win].cursorline = true
@@ -218,9 +258,22 @@ local function buf_text()
 end
 
 -- coroutine helpers ----------------------------------------------------
+local main_co, main_fn -- the main loop coroutine and its body (defined below)
+local function show_error(err)
+  local msg = "cuckcoding: error, continuing: " .. san(err)
+  dbg("ERROR " .. tostring(err))
+  set_notice(msg)
+  pcall(vim.api.nvim_echo, { { msg:sub(1, 200), "ErrorMsg" } }, false, {})
+end
 local function resume(co)
   local ok, err = coroutine.resume(co)
-  if not ok then dbg("ERROR " .. tostring(err)) end
+  if not ok then
+    show_error(err)
+    if co == main_co then -- the main loop died: say so (above) and start it again, the viewer keeps running
+      main_co = coroutine.create(main_fn)
+      vim.defer_fn(function() resume(main_co) end, 1000)
+    end
+  end
 end
 local function sleep(ms)
   local co = coroutine.running()
@@ -552,22 +605,105 @@ local function do_edit(ev)
   dbg(string.format("done Edit(%s) %s equal=%s", mode, ev.file, tostring(buf_text() == disk)))
 end
 
-local function process(ev)
+-- quiet activity: one compact line, no typing, no sound; never touches a file that is being typed
+local function render_log()
+  local h = math.max(1, vim.api.nvim_win_get_height(win))
+  local w = math.max(10, vim.api.nvim_win_get_width(win))
+  local first = math.max(1, #act_log - h + 1)
+  local lines = {}
+  for i = first, #act_log do
+    local l = act_log[i]
+    if vim.fn.strdisplaywidth(l) > w - 1 then l = vim.fn.strcharpart(l, 0, w - 2) .. "…" end
+    lines[#lines + 1] = l
+  end
+  showing_idle, showing_log, shown_file = false, true, nil
+  vim.wo[win].number = false
+  vim.wo[win].cursorline = false
+  vim.bo[buf].filetype = ""
+  vim.bo[buf].syntax = "off"
+  set_lines(lines)
+  vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  clear_cursor()
+  for i = 1, #lines do vim.api.nvim_buf_add_highlight(buf, ns, "LtIdle", i - 1, 0, -1) end
+end
+
+local function activity(ev)
   last_activity = uv.hrtime()
   idle_msg = DEFAULT_IDLE
-  cur = { agent = ev.agent or "?", file = ev.file or "", tool = ev.tool or "" }
+  local line = san(string.format("%s  %s  %s  %s", os.date("%H:%M:%S", math.floor(tonumber(ev.ts) or os.time())),
+    tostring(ev.agent or "?"), tostring(ev.tool or "?"), tostring(ev.summary or "")))
+  act_log[#act_log + 1] = line
+  if #act_log > 200 then table.remove(act_log, 1) end
+  last_act = san(string.format("%s %s %s", tostring(ev.agent or "?"), tostring(ev.tool or "?"), tostring(ev.summary or "")))
+  last_act_t = uv.hrtime()
+  if showing_idle or showing_log then
+    render_log()
+    cur = { agent = "", file = "", tool = "" }
+  end
+  processed = processed + 1
+  winbar()
+end
+
+-- long queue: skip ahead. Edits of one file collapse to a single silent "show the final state" step.
+local SKIP_OVER, QUEUE_CAP, skipped_total = 30, 200, 0
+local function skip_ahead()
+  local counts, seen, out, skipped = {}, {}, {}, 0
+  for _, ev in ipairs(queue) do counts[ev.file] = (counts[ev.file] or 0) + 1 end
+  for _, ev in ipairs(queue) do
+    seen[ev.file] = (seen[ev.file] or 0) + 1
+    if seen[ev.file] < counts[ev.file] then skipped = skipped + 1
+    elseif counts[ev.file] > 1 then
+      local j = {}
+      for k, v in pairs(ev) do j[k] = v end
+      j.tool, j.quiet = "Jump", true
+      out[#out + 1] = j
+    else out[#out + 1] = ev end
+  end
+  while #out > QUEUE_CAP do table.remove(out, 1); skipped = skipped + 1 end
+  queue = out
+  if skipped > 0 then
+    skipped_total = skipped_total + skipped
+    set_notice("skipped " .. skipped_total)
+    dbg("skipped " .. skipped_total)
+  end
+end
+
+local function do_jump(ev)
+  local text = read_file(ev.file)
+  if not text then return end
+  show_text(text, ev.file)
+  sleep(300)
+end
+
+local function process(ev)
+  local src = tostring(ev.source or "")
+  -- sound only for a real, non-quiet edit; never for quiet / shell-derived / git-derived / skipped ones
+  silent_now = not (ev.kind == "edit" and not ev.quiet) or src:find("bash", 1, true) ~= nil or src == "git"
+  last_activity = uv.hrtime()
+  idle_msg = DEFAULT_IDLE
+  cur = { agent = tostring(ev.agent or "?"), file = tostring(ev.file or ""), tool = tostring(ev.tool or "") }
   winbar()
   local ok, err = pcall(function()
-    if ev.tool == "Write" then do_write(ev) else do_edit(ev) end
+    if ev.tool == "Jump" then do_jump(ev)
+    elseif ev.tool == "Write" then do_write(ev)
+    elseif ev.tool == "NotebookEdit" then do_write({ file = ev.file, content = ev.new_source or "" })
+    else do_edit(ev) end
   end)
+  silent_now = false
   if not ok then dbg("ERROR process " .. tostring(err)) end
   last_activity = uv.hrtime()
   processed = processed + 1
 end
 
 -- main loop coroutine ----------------------------------------------------
-local main = coroutine.create(function()
+local faulted = false
+main_fn = function()
   while true do
+    if os.getenv("CUCKCODING_DEBUG_FAULT") and not faulted and #queue > 0 then -- test hook: kill the loop once
+      faulted = true
+      error("injected fault")
+    end
+    if #queue > SKIP_OVER then skip_ahead() end
     if #queue > 0 then
       local ev = table.remove(queue, 1)
       process(ev)
@@ -583,7 +719,8 @@ local main = coroutine.create(function()
       sleep(100)
     end
   end
-end)
+end
+main_co = coroutine.create(main_fn)
 
 -- poller -----------------------------------------------------------------
 local offset = 0
@@ -592,10 +729,14 @@ local partial = ""
 local function push_line(line)
   if line == "" then return end
   local ok, ev = pcall(vim.json.decode, line)
-  if ok and type(ev) == "table" and ev.file and ev.tool then
-    if not REPLAY_CUTOFF or (ev.ts or 0) >= REPLAY_CUTOFF then
-      queue[#queue + 1] = ev
-      dbg("queued " .. tostring(ev.tool) .. " " .. tostring(ev.file))
+  if ok and type(ev) == "table" then
+    if not REPLAY_CUTOFF or (tonumber(ev.ts) or 0) >= REPLAY_CUTOFF then
+      if ev.kind == "activity" then
+        if type(ev.tool) == "string" and ev.tool ~= "" then activity(ev) end
+      elseif type(ev.file) == "string" and ev.file ~= "" and type(ev.tool) == "string" then
+        queue[#queue + 1] = ev
+        dbg("queued " .. tostring(ev.tool) .. " " .. tostring(ev.file))
+      end
     end
   end
 end
@@ -634,6 +775,7 @@ local timer = uv.new_timer()
 timer:start(50, 200, vim.schedule_wrap(function()
   local ok, err = pcall(poll)
   if not ok then dbg("ERROR poll " .. tostring(err)) end
+  if notice ~= "" then pcall(winbar) end -- lets a notice expire
 end))
-vim.schedule(function() resume(main) end)
+vim.schedule(function() resume(main_co) end)
 dbg("started events=" .. EVENTS .. " offset=" .. offset)

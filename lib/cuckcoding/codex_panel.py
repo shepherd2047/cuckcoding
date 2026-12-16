@@ -13,6 +13,7 @@ from . import common
 
 START = b"# >>> cuckcoding Codex panel demo >>>"
 END = b"# <<< cuckcoding Codex panel demo <<<"
+CLAIM_MAX_AGE = 60  # seconds: a claim older than this is from a tab that crashed
 BLOCK = re.compile(rb"\n" + START + rb"\n[^\n]*\n" + END + rb"\n")
 
 
@@ -40,27 +41,42 @@ def read(path):
     return path.read_bytes() if path.exists() else b""
 
 
-def replace(path, content):
-    # Keep permissions and preserve the target of a dotfile symlink.
-    mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-        tmp = Path(f.name)
-        try:
-            os.chmod(tmp, mode)
-            f.write(content)
-            f.flush()
-            os.replace(tmp, path)
-        finally:
-            if tmp.exists():
-                tmp.unlink()
+def modify(path, fn):
+    """Read-modify-write that re-reads just before the rename: if the file changed meanwhile (an editor saved,
+    another tab), compute again from the new content instead of overwriting it. Gives up after a few rounds."""
+    for _ in range(5):
+        before = read(path)
+        after = fn(before)
+        if after == before:
+            return False
+        tmp = None
+        mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+            tmp = Path(f.name)
+            try:
+                os.chmod(tmp, mode)
+                f.write(after)
+                f.flush()
+                if read(path) != before:
+                    continue  # changed under us: try again with the new content
+                os.replace(tmp, path)
+                return True
+            finally:
+                if tmp.exists():
+                    tmp.unlink()
+    return False
 
 
 def disarm(path=None):
     path = path or startup_file()
-    before = read(path)
-    after = BLOCK.sub(b"", before)
-    if before != after:
-        replace(path, after)
+    modify(path, lambda before: BLOCK.sub(b"", before))
+
+
+def guard_line(owner, deadline, data, command):
+    """The zsh line that arms the demo. The deadline is checked by the shell itself, so an unused block does
+    nothing (starts no Python) once it has expired, even if it is still in the file."""
+    return ('if [[ -t 0 && -t 1 && "$PPID" == ' + str(owner) + ' && $(date +%s) -lt ' + str(int(deadline))
+            + ' ]]; then CUCKCODING_HOME=' + shlex.quote(data) + ' ' + command + ' "$PPID"; fi')
 
 
 def prepare():
@@ -71,15 +87,13 @@ def prepare():
     path = startup_file()
     data = os.path.abspath(common.data_dir())
     script = str(Path(__file__).resolve().parents[1] / "cc.py")
-    arguments = [sys.executable, "-I", script, "_launch-codex-panel-demo",
-                 str(path), str(owner), str(int(time.time()) + 120)]
+    deadline = int(time.time()) + 120
+    arguments = [sys.executable, "-I", script, "_launch-codex-panel-demo", str(path), str(owner), str(deadline)]
     command = " ".join(shlex.quote(x) for x in arguments)
-    # Guard on the actual desktop parent's PID before launching Python.
-    line = ('if [[ -t 0 && -t 1 && "$PPID" == ' + str(owner)
-            + ' ]]; then CUCKCODING_HOME=' + shlex.quote(data) + ' ' + command
-            + ' "$PPID"; fi')
-    before = BLOCK.sub(b"", read(path))
-    replace(path, before + b"\n" + START + b"\n" + line.encode() + b"\n" + END + b"\n")
+    # Guard on the actual desktop parent's PID and on the deadline before launching Python.
+    line = guard_line(owner, deadline, data, command)
+    arm = lambda before: BLOCK.sub(b"", before) + b"\n" + START + b"\n" + line.encode() + b"\n" + END + b"\n"  # noqa: E731
+    modify(path, arm)
     print("cuckcoding: Codex panel demo ready. Open a NEW terminal panel now.")
     return 0
 
@@ -89,7 +103,13 @@ def launch(path, owner, deadline, parent):
         return 0
     # Serialize concurrent tabs. The winner removes the hook before playing.
     claim = Path(common.data_dir()) / "codex-panel-demo.claim"
+    try:  # a claim left by a crashed tab must not block the demo forever
+        if claim.exists() and time.time() - claim.stat().st_mtime > CLAIM_MAX_AGE:
+            claim.unlink()
+    except OSError:
+        pass
     try:
+        os.makedirs(str(claim.parent), mode=0o700, exist_ok=True)
         fd = os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError:
         return 0
@@ -100,7 +120,10 @@ def launch(path, owner, deadline, parent):
             return 0
         disarm(path)
     finally:
-        claim.unlink()
+        try:
+            claim.unlink()
+        except OSError:
+            pass
     if time.time() > int(deadline):
         return 0
     from .cli import main
