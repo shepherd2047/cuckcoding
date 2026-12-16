@@ -9,9 +9,10 @@ import tempfile
 
 from . import common
 
-MATCHER = "Edit|Write|MultiEdit|NotebookEdit|Bash"
-PRE_MATCHER = "Bash"
-EVENTS = (("PostToolUse", MATCHER), ("PreToolUse", PRE_MATCHER))
+MATCHER = "*"  # every tool: the hook decides what matters
+# Only the two events whose payloads are verified in the Claude Code hooks docs to carry tool_name, tool_input
+# and tool_use_id; failures and denials are seen through the transcript's tool_result.
+EVENTS = (("PreToolUse", MATCHER), ("PostToolUse", MATCHER))
 BACKUP_SUFFIX = ".bak-cuckcoding"
 RETRIES = 6
 
@@ -72,6 +73,12 @@ def is_stale(cmd):
         return False
     if _STALE_RE.search(p):
         return True
+    try:  # another install's app dir (it carries our marker)
+        if p.replace("\\", "/").endswith("/lib/hook.py") and \
+                os.path.exists(os.path.join(os.path.dirname(os.path.dirname(p)), common.MARKER)):
+            return True
+    except Exception:
+        pass
     m = (_manifest().get("settings") or {}).get("command")
     return bool(m) and cmd == m
 
@@ -236,6 +243,15 @@ def _find(data):
     return any(is_ours(h.get("command")) for _g, h in _entries(data))
 
 
+def registered_events(data):
+    """Events in which our hook is registered under a matcher covering every tool ('*' or empty)."""
+    out = []
+    for ev, _m in EVENTS:
+        if any(is_ours(h.get("command")) and g.get("matcher") in (None, "", "*") for g, h in _entries(data, ev)):
+            out.append(ev)
+    return out
+
+
 def _manifest():
     try:
         with open(common.manifest_path(), encoding="utf-8") as f:
@@ -276,17 +292,24 @@ def install():
         for ev, matcher in EVENTS:
             mine = [(g, h) for g, h in _entries(data, ev)
                     if is_ours(h.get("command")) or is_stale(h.get("command"))]
-            if mine:
+            kept = 0
+            for g, h in mine:
                 existing = True
-                for g, h in mine:
-                    if h.get("command") != cmd:
-                        h["command"] = cmd
-                        changed = True
-                    if g.get("matcher") != matcher and all(
-                            isinstance(x, dict) and (is_ours(x.get("command")) or is_stale(x.get("command")))
-                            for x in g["hooks"]):
-                        g["matcher"] = matcher
-                        changed = True
+                pure = all(isinstance(x, dict) and (is_ours(x.get("command")) or is_stale(x.get("command")))
+                           for x in g["hooks"])
+                if not pure and g.get("matcher") not in (None, "", matcher):
+                    # shared with a foreign hook and too narrow: never rewrite their matcher, move ours out
+                    g["hooks"] = [x for x in g["hooks"] if x is not h]
+                    changed = True
+                    continue
+                kept += 1
+                if h.get("command") != cmd:
+                    h["command"] = cmd
+                    changed = True
+                if pure and g.get("matcher") != matcher:
+                    g["matcher"] = matcher
+                    changed = True
+            if kept:
                 continue
             if not isinstance(data.get("hooks"), dict):
                 data["hooks"] = {}
@@ -306,8 +329,10 @@ def install():
         old = m.get("settings") if isinstance(m.get("settings"), dict) else {}
         if status == "added":
             old = dict(info, file=path)
-        else:  # an older install gaining the PreToolUse entry: remember only what we created now
-            old.update((k, v) for k, v in info.items() if k.startswith("created_") and k.endswith("tooluse"))
+        else:  # an older install gaining new events: remember only the containers we created now
+            for k, v in info.items():
+                if k.startswith("created_") and k not in ("created_file", "created_hooks"):
+                    old.setdefault(k, v)
         old["command"] = cmd
         m["settings"] = old
         _save_manifest(m)
@@ -315,7 +340,8 @@ def install():
 
 
 def uninstall():
-    """Remove exactly our hook entries; prune containers we created. Returns status string."""
+    """Remove exactly our hook entries (also stale ones from another app dir, in ANY hook event); prune
+    containers we created. The backup is kept. Returns status string."""
     path = settings_file()
     info = _manifest().get("settings") or {}
     if not isinstance(info, dict):
@@ -323,15 +349,18 @@ def uninstall():
     mcmd = info.get("command")
 
     def mine(c):
-        return is_ours(c) or (bool(mcmd) and c == mcmd)
+        return is_ours(c) or is_stale(c) or (bool(mcmd) and c == mcmd)
+
+    def all_events(data):
+        hooks = data.get("hooks")
+        return [ev for ev, lst in hooks.items() if isinstance(lst, list)] if isinstance(hooks, dict) else []
 
     def fn(data, existed):
-        if not existed or not any(mine(h.get("command")) for ev, _m in EVENTS for _g, h in _entries(data, ev)):
+        evs = all_events(data) if existed else []
+        if not any(mine(h.get("command")) for ev in evs for _g, h in _entries(data, ev)):
             return "absent", "none"
-        for ev, _m in EVENTS:
+        for ev in evs:
             post = _post_list(data, ev)
-            if not post:
-                continue
             for grp in list(post):
                 if not (isinstance(grp, dict) and isinstance(grp.get("hooks"), list)):
                     continue
@@ -348,10 +377,6 @@ def uninstall():
         return "removed", "write"
 
     try:
-        status = _modify(path, fn)
+        return _modify(path, fn)
     except (ValueError, OSError):
         return "unreadable"
-    bak = path + BACKUP_SUFFIX
-    if status == "removed" and os.path.exists(bak):
-        _rm(bak)
-    return status

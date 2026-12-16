@@ -53,7 +53,7 @@ class Sandbox(unittest.TestCase):
         os.makedirs(self.home)
         self.saved = dict(os.environ)
         for k in list(os.environ):
-            if k.startswith("CUCKCODING_"):
+            if k.startswith("CUCKCODING_") or k == "CLAUDE_CONFIG_DIR":
                 del os.environ[k]
         os.environ["HOME"] = self.home
         os.environ["USERPROFILE"] = self.home  # Windows
@@ -63,7 +63,48 @@ class Sandbox(unittest.TestCase):
         os.environ["CUCKCODING_REG_KEY"] = r"Software\cuckcoding-test-env"  # ...and if a test re-enables it, a scratch key
         self.data = os.path.join(self.home, ".cuckcoding")
 
+    def reap_watchers(self):
+        """A test may start a detached `cc.py watch` without meaning to (cuckcoding run/demo/open start
+        one and never kill it, by design). Stop every watcher whose lock/pid file lies in this test's temp
+        tree, and only those (a pid is signalled only if its command line is `cc.py watch`)."""
+        import signal
+        import time
+        pids = set()
+        for root, dirs, files in os.walk(self.tmp):
+            if "watcher.lock" in files:
+                try:
+                    with open(os.path.join(root, "watcher.lock"), encoding="utf-8", errors="replace") as f:
+                        pids.add(int(f.read().split()[0]))
+                except (OSError, ValueError, IndexError):
+                    pass
+            dirs[:] = [d for d in dirs if d not in (".git", "node_modules")]
+        for pid in pids:
+            try:
+                cmd = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True,
+                                     text=True, timeout=10).stdout if os.name != "nt" else ""
+            except Exception:
+                continue
+            if "cc.py" not in cmd or "watch" not in cmd:
+                continue
+            for sig, wait in ((signal.SIGTERM, 3.0), (signal.SIGKILL, 2.0)):
+                try:
+                    os.kill(pid, sig)
+                except OSError:
+                    break
+                end = time.time() + wait
+                while time.time() < end:
+                    try:
+                        os.kill(pid, 0)
+                    except OSError:
+                        break
+                    time.sleep(0.05)
+                else:
+                    continue
+                break
+
     def tearDown(self):
+        if os.name != "nt":
+            self.reap_watchers()
         os.environ.clear()
         os.environ.update(self.saved)
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -74,6 +115,12 @@ class Sandbox(unittest.TestCase):
             return []
         with open(p, encoding="utf-8") as f:
             return [json.loads(l) for l in f if l.strip()]
+
+    def edits(self):
+        return [e for e in self.events() if e.get("kind") == "edit"]
+
+    def activity(self):
+        return [e for e in self.events() if e.get("kind") == "activity"]
 
     def log(self):
         p = os.path.join(self.data, "edits.log")

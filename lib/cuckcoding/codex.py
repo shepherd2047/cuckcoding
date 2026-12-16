@@ -15,14 +15,12 @@ Patch format:
 import os
 import re
 import json
-import glob
 import time
 import datetime
 
 from . import common
 from .watch import FollowAdapter
 
-HOLD = 3.0  # seconds to wait for the tool output so the file on disk is already patched
 
 
 # ---- patch parsing ---------------------------------------------------------
@@ -52,7 +50,7 @@ def extract_patches(text):
 
 
 def _abs(path, cwd):
-    path = path.strip()
+    path = str(path).strip()
     if os.path.isabs(path) or not cwd:
         return path
     return os.path.normpath(os.path.join(cwd, path))
@@ -200,79 +198,170 @@ def parse_ts(s):
 # ---- adapter ---------------------------------------------------------------
 CALL_TYPES = ("custom_tool_call", "function_call", "local_shell_call")
 OUT_TYPES = ("custom_tool_call_output", "function_call_output")
+PEND_MAX = 500
+PEND_TTL = 3600
+_FAIL_TEXT = ("verification failed", "failed to apply", "failed to find expected lines", "patch rejected",
+              "apply_patch failed", "error: ", "no such file", "permission denied", "rejected by user",
+              "denied by user")
+
+
+def output_failed(out):
+    """Did a tool output (custom_tool_call_output / function_call_output / patch_apply_end) report failure?
+    Looks at JSON metadata.exit_code / success, an `Exit code: N` header, and well-known failure texts."""
+    if isinstance(out, dict):
+        if out.get("success") is False:
+            return True
+        md = out.get("metadata")
+        if isinstance(md, dict) and isinstance(md.get("exit_code"), int) and md["exit_code"] != 0:
+            return True
+        out = out.get("output") if isinstance(out.get("output"), str) else out.get("stderr")
+    if not isinstance(out, str):
+        return False
+    t = out.strip()
+    if t[:1] == "{":
+        try:
+            return output_failed(json.loads(t))
+        except Exception:
+            pass
+    head = t[:400].lower()
+    m = re.match(r"exit code:\s*(-?\d+)", head)
+    if m and int(m.group(1)) != 0:
+        return True
+    return any(x in head for x in _FAIL_TEXT)
 
 
 class CodexAdapter(FollowAdapter):
     name = "codex"
-    hold = HOLD
 
-    def paths(self):
-        pat = os.path.join(common.codex_dir(), "sessions", "**", "rollout-*.jsonl")
-        return glob.iglob(pat, recursive=True)
+    def __init__(self):
+        FollowAdapter.__init__(self)
+        self._next_top = 0.0
+
+    def discover(self, now):
+        root = os.path.join(common.codex_dir(), "sessions")
+        self.scan_dir(root, now, lambda n: n.startswith("rollout-") and n.endswith(".jsonl"), max_depth=5)
 
     def parse(self, path, lines, ctx):
         out = []
-        pend = ctx.setdefault("pending", {})
-        handled = ctx.setdefault("handled", set())
         for ln in lines:
-            if not ln:
-                continue
-            interesting = ("Begin Patch" in ln or "patch_apply" in ln or '"session_meta"' in ln
-                           or '"turn_context"' in ln or "_output" in ln)
-            if not interesting:
-                continue
             try:
-                d = json.loads(ln)
-            except Exception:
-                continue
-            typ, p = d.get("type"), d.get("payload")
-            if not isinstance(p, dict):
-                continue
-            ts = parse_ts(d.get("timestamp") or "") or time.time()
-            if typ in ("session_meta", "turn_context"):
-                if isinstance(p.get("cwd"), str):
-                    ctx["cwd"] = p["cwd"]
-                continue
-            ptype = p.get("type")
-            if typ == "response_item" and ptype in OUT_TYPES:
-                cid = p.get("call_id")
-                if cid in pend:
-                    out += pend.pop(cid)[1]
-                continue
-            cid = p.get("call_id") or p.get("id")
-            recs = []
-            if typ == "response_item" and ptype in CALL_TYPES:
-                if cid in handled:
-                    continue
-                cwd = _find_key(p.get("arguments"), "workdir") or ctx.get("cwd", "")
-                if not os.path.isabs(cwd) and ctx.get("cwd"):
-                    cwd = os.path.join(ctx["cwd"], cwd)
-                text = "\n".join(_strings(p.get("input")) + _strings(p.get("arguments")) + _strings(p.get("action")))
-                for patch in extract_patches(text):
-                    recs += parse_patch(patch, cwd, "codex", ts)
-            elif typ == "event_msg" and ptype == "patch_apply_begin":
-                if cid in handled:
-                    continue
-                recs = self._from_changes(p.get("changes") or {}, ctx.get("cwd", ""), ts)
-            else:
-                continue
-            if not recs:
-                continue
-            handled.add(cid)
-            for i, r in enumerate(recs):
-                r["id"] = "codex:%s#%d" % (cid, i)
-            if cid and typ == "response_item" and self.hold > 0 and not self.first:
-                pend[cid] = (time.time() + self.hold, recs)
-            else:
-                out += recs
+                out += self._line(ln, ctx)
+            except Exception as e:
+                from .watch import log_error
+                log_error("codex: %s: %s" % (os.path.basename(path), e))
         return out
+
+    def _line(self, ln, ctx):
+        if not ln:
+            return []
+        if ln[:1] == "\ufeff":
+            ln = ln[1:]
+        interesting = ("Begin Patch" in ln or "patch_apply" in ln or '"session_meta"' in ln
+                       or '"turn_context"' in ln or "_output" in ln or '"function_call"' in ln
+                       or '"custom_tool_call"' in ln or '"local_shell_call"' in ln
+                       or '"web_search_call"' in ln)
+        if not interesting:
+            return []
+        try:
+            d = json.loads(ln)
+        except Exception:
+            return []
+        if not isinstance(d, dict):
+            return []
+        pend = ctx.setdefault("pending", {})   # call id -> (time, [edit records]) waiting for the output
+        handled = ctx.setdefault("handled", set())
+        typ, p = d.get("type"), d.get("payload")
+        if not isinstance(p, dict):
+            return []
+        ts = parse_ts(d.get("timestamp") or "") or time.time()
+        if typ in ("session_meta", "turn_context"):
+            if isinstance(p.get("cwd"), str):
+                ctx["cwd"] = p["cwd"]
+            return []
+        ptype = p.get("type")
+        cwd0 = ctx.get("cwd", "")
+        if (typ == "response_item" and ptype in OUT_TYPES) or (typ == "event_msg" and ptype == "patch_apply_end"):
+            cid = p.get("call_id")
+            item = pend.pop(cid, None) if cid else None
+            if not item:
+                return []
+            failed = output_failed(p if ptype == "patch_apply_end" else p.get("output"))
+            if not failed and ptype == "patch_apply_end" and p.get("success") is False:
+                failed = True
+            if failed:
+                r = item[1][0]
+                return [dict(common.activity_rec("apply_patch", {}, "codex", r["ts"], r.get("cwd", ""), "codex",
+                                                 "failed: apply_patch %s" % (r.get("file") or "")),
+                             id="codex:%s!" % cid)]
+            return item[1]
+        raw_cid = p.get("call_id") or p.get("id")
+        cid = raw_cid if isinstance(raw_cid, str) and raw_cid else None
+        if typ == "response_item" and ptype == "web_search_call":
+            act = p.get("action") if isinstance(p.get("action"), dict) else {}
+            q = act.get("query") or " ".join(str(x) for x in (act.get("queries") or [])) or act.get("url") or ""
+            return [dict(common.activity_rec("web_search", {"query": q}, "codex", ts, cwd0, "codex"),
+                         id="codex:ws:" + common.content_key("codex", "web_search", {"q": q, "ts": ts})[:16])]
+        # M-19: a call without any id gets an id from its own line; it never marks other id-less calls handled
+        eid = cid or "h" + common.content_key("codex", "line", ln)[:16]
+        if eid in handled:
+            return []
+        recs = []
+        if typ == "response_item" and ptype in CALL_TYPES:
+            cwd = _find_key(p.get("arguments"), "workdir") or cwd0
+            if not os.path.isabs(cwd) and cwd0:
+                cwd = os.path.join(cwd0, cwd)
+            text = "\n".join(_strings(p.get("input")) + _strings(p.get("arguments")) + _strings(p.get("action")))
+            for patch in extract_patches(text):
+                recs += parse_patch(patch, cwd, "codex", ts)
+            if not recs:  # not an edit: every other tool call is a quiet activity event
+                handled.add(eid)
+                return [self._activity(p, ts, cwd0, eid)]
+        elif typ == "event_msg" and ptype == "patch_apply_begin":
+            recs = self._from_changes(p.get("changes") or {}, cwd0, ts)
+        else:
+            return []
+        if not recs:
+            return []
+        handled.add(eid)
+        for i, r in enumerate(recs):
+            r["id"] = "codex:%s#%d" % (eid, i)
+        if not cid:
+            return recs  # nothing to verify against: show it
+        if len(pend) >= PEND_MAX:
+            pend.pop(next(iter(pend)))
+        pend[cid] = (time.time(), recs)   # shown only after the matching output says it worked (H-2)
+        return []
+
+    def _activity(self, p, ts, cwd, cid):
+        args = p.get("arguments")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except Exception:
+                args = {"command": args}
+        if not isinstance(args, dict):
+            args = {}
+        if p.get("type") == "local_shell_call":
+            act = p.get("action") if isinstance(p.get("action"), dict) else {}
+            args = {"command": act.get("command")}
+            name = "shell"
+        else:
+            name = p.get("name") if isinstance(p.get("name"), str) and p.get("name") else "tool"
+            if isinstance(p.get("input"), str) and not args:
+                args = {"command": p["input"]}
+        if "cmd" in args and "command" not in args:
+            args["command"] = args["cmd"]
+        return dict(common.activity_rec(name, args, "codex", ts, cwd, "codex"), id="codex:%s" % cid)
 
     def _from_changes(self, changes, cwd, ts):
         recs = []
+        if not isinstance(changes, dict):
+            return recs
         for path, ch in changes.items():
-            if not isinstance(ch, dict):
+            if not isinstance(ch, dict) or not isinstance(path, str):
                 continue
-            base = {"ts": ts, "agent": "codex", "file": _abs(ch.get("move_path") or path, cwd), "cwd": cwd, "source": "codex"}
+            mv = ch.get("move_path") if isinstance(ch.get("move_path"), str) else None
+            base = {"ts": ts, "agent": "codex", "file": _abs(mv or path, cwd), "cwd": cwd, "source": "codex"}
             t = ch.get("type")
             if t == "add":
                 recs.append(dict(base, tool="Write", content=ch.get("content") or ""))
@@ -282,8 +371,9 @@ class CodexAdapter(FollowAdapter):
         return recs
 
     def tick(self, ctx):
-        pend = ctx.get("pending") or {}
-        now, out = time.time(), []
-        for cid in [c for c, (dl, _) in pend.items() if dl <= now]:
-            out += pend.pop(cid)[1]
-        return out
+        pend = ctx.get("pending")
+        if pend:  # never emitted unverified: an output that never comes just expires
+            now = time.time()
+            for k in [k for k, (t, _r) in pend.items() if now - t > PEND_TTL]:
+                del pend[k]
+        return []
