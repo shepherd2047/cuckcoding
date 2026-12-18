@@ -61,6 +61,7 @@ class RealMatrix(Base):
         by = {}
         for e in evs:
             by.setdefault(e["id"].split("#")[0], []).append(e)
+        self.assertEqual([len(by.pop(t + ":out", [])) for t, n, _i in self.calls() if n == "Bash"], [1])  # its end
         self.assertEqual(len(by), len(REAL_KEYS))
         for tid, name, _inp in self.calls():
             es = by[tid]
