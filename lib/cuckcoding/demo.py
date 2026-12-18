@@ -1,4 +1,5 @@
-"""Built-in demo: a scripted, harmless sequence of edits replayed through the normal typing engine.
+"""Built-in demo: a scripted, harmless sequence of edits replayed through the normal typing engine, with one
+shell command acted out in between (a terminal scene; the command and its output are scripted too).
 
 Files live in a throwaway temp dir that this module creates and removes. Nothing in them is ever executed.
 """
@@ -11,7 +12,7 @@ AGENT = "cuckcoding demo"
 BANNER = "Demo over. Waiting for your agent to edit something. I'll watch."
 _set_speed = False
 SPEED = 1.0
-MAX_SECONDS = 18
+MAX_SECONDS = 21  # the terminal scene adds about 2.5 s to the three edits
 MIN_SECONDS = 12
 
 HELLO_WRITE = '''def greet(name):
@@ -21,6 +22,9 @@ HELLO_WRITE = '''def greet(name):
 if __name__ == "__main__":
     print(greet("World"))
 '''
+
+RUN_COMMAND = "python hello.py"
+RUN_OUTPUT = "Hello, World!"
 
 EDITS = [
     ('    return f"Hello, {name}!"', '    return f"你好，{name}！你在看我写代码。"'),
@@ -35,6 +39,12 @@ def build(dirpath, now=None):
     text = HELLO_WRITE
     events = [{"ts": now, "kind": "edit", "quiet": False, "agent": AGENT, "tool": "Write", "file": path,
                "content": text}]
+    # a terminal scene: the file as first written is "run" (scripted: nothing is executed)
+    run = {"ts": now + 0.3, "kind": "activity", "quiet": True, "agent": AGENT, "tool": "Bash", "cwd": dirpath,
+           "source": "demo", "scene": "terminal", "shell": "bash"}
+    events.append(dict(run, phase="start", id="demo-run", summary=RUN_COMMAND, command=RUN_COMMAND))
+    events.append(dict(run, ts=now + 0.6, phase="end", id="demo-run:out", ref="demo-run", summary="=> ok (0.1s)",
+                       output=RUN_OUTPUT, truncated=0, failed=False, interrupted=False, ms=100))
     for i, (old, new) in enumerate(EDITS, 1):
         assert text.count(old) == 1, old
         text = text.replace(old, new)

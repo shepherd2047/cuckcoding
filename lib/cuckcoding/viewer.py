@@ -241,10 +241,14 @@ def _typing(args):
         st = sound.load()
         st["muted"] = True
         sound.save(st)
+    from . import terminal
+    if "--no-terminal" in args or "--terminal" in args:  # saved, like --mute: the hook reads it too
+        terminal.set_enabled("--no-terminal" not in args)
     exe = shutil.which(nvim_cmd())
     plain_mode = "--plain" in args or not exe or not nvim_ok(exe)
     env = dict(os.environ, CUCKCODING_EVENTS=common.events_path(), CUCKCODING_HOME=common.data_dir())
     env["CUCKCODING_PY"] = sys.executable or "python3"  # typing.lua starts the sound helper with it
+    env["CUCKCODING_NO_TERMINAL"] = "0" if terminal.enabled() else "1"  # typing.lua reads only the variable
     if replay:
         env["CUCKCODING_REPLAY"] = replay
     watch_dir = args[args.index("--dir") + 1] if "--dir" in args and args.index("--dir") + 1 < len(args) else None

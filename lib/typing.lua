@@ -1,6 +1,8 @@
 -- cuckcoding: replay your agent's edits (events.jsonl) as hand-typed code. Standalone nvim config, no plugins.
 -- Env: CUCKCODING_REPLAY=<minutes>  CUCKCODING_EVENTS=<path>  CUCKCODING_HOME=<dir>
 --      CUCKCODING_DEBUG=<logfile>  CUCKCODING_SPEED=<n, 1=human>  CUCKCODING_DUMP=<file> (test: dump buffer + quit when idle)
+--      CUCKCODING_NO_TERMINAL=1 (shell commands as one activity line instead of a terminal scene; the launcher
+--      sets it from the saved `cuckcoding --no-terminal` setting)
 vim.cmd("syntax on")
 vim.cmd("filetype plugin on")
 vim.o.termguicolors = true
@@ -66,6 +68,11 @@ math.randomseed(os.time() + (uv.hrtime() % 100000))
 vim.api.nvim_set_hl(0, "LtDel", { bg = "#6b1d1d", fg = "#ffb4b4" })
 vim.api.nvim_set_hl(0, "LtNew", { bg = "#1d4d2b" })
 vim.api.nvim_set_hl(0, "LtIdle", { fg = "#8a8a8a", italic = true })
+vim.api.nvim_set_hl(0, "LtPrompt", { fg = "#7fd787", bold = true }) -- terminal scene: the prompt
+vim.api.nvim_set_hl(0, "LtDim", { fg = "#8a8a8a" })                 -- ...running line, "N more lines", block title
+vim.api.nvim_set_hl(0, "LtOk", { fg = "#7fd787" })                  -- ...status line
+vim.api.nvim_set_hl(0, "LtFail", { fg = "#ff8787" })
+vim.api.nvim_set_hl(0, "LtWarn", { fg = "#d7af5f" })
 vim.api.nvim_set_hl(0, "WinBar", { bg = "#303030", fg = "#d0d0d0", bold = true })
 vim.api.nvim_set_hl(0, "WinBarNC", { bg = "#303030", fg = "#d0d0d0", bold = true })
 
@@ -150,6 +157,7 @@ local cur = { agent = "", file = "", tool = "" }
 local last_activity = uv.hrtime()
 local showing_idle = false
 local showing_log = false
+local showing_term = false -- the buffer shows a terminal scene
 
 local function short(p)
   local q = p:gsub("\\", "/")
@@ -220,6 +228,7 @@ end
 local function idle_screen()
   showing_idle = true
   showing_log = false
+  showing_term = false
   shown_file = nil
   cur = { agent = "", file = "", tool = "" }
   vim.bo[buf].filetype = ""
@@ -244,6 +253,7 @@ local shown_file = nil -- file whose text is on screen (so a later edit can buil
 local function show_text(text, path)
   showing_idle = false
   showing_log = false
+  showing_term = false
   shown_file = path
   vim.wo[win].number = true
   vim.wo[win].cursorline = true
@@ -616,7 +626,7 @@ local function render_log()
     if vim.fn.strdisplaywidth(l) > w - 1 then l = vim.fn.strcharpart(l, 0, w - 2) .. "…" end
     lines[#lines + 1] = l
   end
-  showing_idle, showing_log, shown_file = false, true, nil
+  showing_idle, showing_log, showing_term, shown_file = false, true, false, nil
   vim.wo[win].number = false
   vim.wo[win].cursorline = false
   vim.bo[buf].filetype = ""
@@ -644,10 +654,246 @@ local function activity(ev)
   winbar()
 end
 
+-- terminal scene: a shell command acted out (prompt, the command typed, "running", output, status line) ------
+-- After the command is typed the scene waits for its end record. It stops waiting after TERM_WAIT_MAX seconds,
+-- or after TERM_WAIT_BUSY seconds once something else is queued behind it (a long-running command never blocks
+-- the queue). Both count viewer time (scaled by CUCKCODING_SPEED like every pause). The output of a scene that
+-- was left like that, or whose start was never seen, is shown later, in queue order, as a compact block.
+local TERM_WAIT_MAX, TERM_WAIT_BUSY, TERM_POLL_MS = 120, 3, 150
+local TERM_BLOCK_LINES, TERM_TYPE_CAP, TERM_REMEMBER = 12, 8, 500
+local TERM_ON = (function()
+  local v = (os.getenv("CUCKCODING_NO_TERMINAL") or "0"):lower():gsub("^%s+", ""):gsub("%s+$", "")
+  return v == "" or v == "0" or v == "false" or v == "no" or v == "off"
+end)()
+local term_open = {} -- start id -> true: scenes queued or playing, their end record is expected
+local term_ends = {} -- start id -> end record that arrived for one of those
+local term_late = {} -- start id -> command: scenes we stopped waiting for (their end comes as a block)
+local term_skip = {} -- start id -> true: scenes shown as one line (skip-ahead): so is their end
+local term_done = {} -- start id -> true: the end was already shown (a start arriving now is one line)
+local MORE_PAT = "^\226\128\166 %d+ more lines? \226\128\166$"
+
+local mem_n = setmetatable({}, { __mode = "k" })
+local function remember(t, k, v)
+  if t[k] == nil then mem_n[t] = (mem_n[t] or 0) + 1 end
+  if mem_n[t] > TERM_REMEMBER then
+    for key in pairs(t) do t[key] = nil end
+    mem_n[t] = 1
+  end
+  t[k] = v
+end
+
+-- text of a scene: LF only (never a ^M on screen), every other control character visible
+local function term_clean(s)
+  s = lf(type(s) == "string" and s or "")
+  return (s:gsub("[%z\1-\8\11-\31\127]", function(c) return string.format("\\x%02x", c:byte()) end))
+end
+
+local function term_prompt(ev)
+  local cwd = type(ev.cwd) == "string" and ev.cwd or ""
+  local name = san(cwd:gsub("\\", "/"):gsub("/+$", ""):match("([^/]+)$") or "")
+  if vim.fn.strchars(name) > 24 then name = vim.fn.strcharpart(name, 0, 23) .. "…" end
+  return (name ~= "" and (name .. " ") or "") .. (ev.shell == "powershell" and "PS> " or "$ ")
+end
+
+local function term_status_text(e)
+  local s
+  if e.interrupted == true then s = "interrupted"
+  elseif e.background == true then s = "running in background"
+  elseif type(e.exit) == "number" then s = string.format("exit %d", e.exit)
+  elseif e.failed == true then s = "failed"
+  else s = "ok" end
+  local ms = e.ms
+  if type(ms) == "number" and ms >= 0 then
+    if ms < 60000 then s = s .. string.format(" (%.1fs)", ms / 1000)
+    else s = s .. string.format(" (%dm%02ds)", math.floor(ms / 60000), math.floor(ms / 1000) % 60) end
+  end
+  return s
+end
+
+local function term_screen()
+  showing_idle, showing_log, showing_term, shown_file = false, false, true, nil
+  vim.wo[win].number = false
+  vim.wo[win].cursorline = false
+  vim.bo[buf].filetype = ""
+  vim.bo[buf].syntax = "off"
+  set_lines({ "" })
+  vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  clear_cursor()
+end
+
+local function term_end_pos()
+  local n = vim.api.nvim_buf_line_count(buf)
+  local l = vim.api.nvim_buf_get_lines(buf, n - 1, n, false)[1] or ""
+  return n - 1, #l
+end
+
+-- append text (may hold newlines) at the end of the scene; the view follows the end
+local function term_add(s, hl)
+  local r, c = term_end_pos()
+  local parts = vim.split(s, "\n", { plain = true })
+  vim.api.nvim_buf_set_text(buf, r, c, r, c, parts)
+  if hl then
+    for i, part in ipairs(parts) do
+      local c0 = (i == 1) and c or 0
+      if part ~= "" then
+        pcall(vim.api.nvim_buf_set_extmark, buf, ns, r + i - 1, c0, { end_col = c0 + #part, hl_group = hl })
+      end
+    end
+  end
+  local r2, c2 = term_end_pos()
+  set_cursor(r2, c2)
+end
+
+local function term_lines(out)
+  out = term_clean(out):gsub("\t", "    ")
+  if out == "" then return {} end
+  return vim.split(out, "\n", { plain = true })
+end
+
+local function term_status(e)
+  local hl = "LtOk"
+  if e.interrupted == true or e.background == true then hl = "LtWarn"
+  elseif e.failed == true or (type(e.exit) == "number" and e.exit ~= 0) then hl = "LtFail" end
+  term_add("[" .. term_status_text(e) .. "]", hl)
+end
+
+-- "running" until the scene's end record is here -> that record, or nil when we stop waiting
+local function term_wait(rid)
+  local row = vim.api.nvim_buf_line_count(buf) - 1
+  local waited, k = 0, 0
+  local function line(text)
+    vim.api.nvim_buf_set_lines(buf, row, row + 1, false, { text })
+    vim.api.nvim_buf_clear_namespace(buf, ns, row, row + 1)
+    if text ~= "" then pcall(vim.api.nvim_buf_set_extmark, buf, ns, row, 0, { end_col = #text, hl_group = "LtDim" }) end
+    set_cursor(row, #text)
+  end
+  while true do
+    local e = term_ends[rid]
+    if e and k > 0 then
+      term_ends[rid] = nil
+      line("")
+      return e
+    end
+    if not e and k > 0 and (waited > TERM_WAIT_MAX * 1000 or (waited > TERM_WAIT_BUSY * 1000 and #queue > 0)) then
+      line("")
+      return nil
+    end
+    line("running" .. string.rep(".", k % 4))
+    if e then sleep(250) -- already here (replay, a fast command): still one beat of "running"
+    else sleep(TERM_POLL_MS); waited = waited + TERM_POLL_MS end
+    k = k + 1
+  end
+end
+
+local function do_terminal(ev)
+  local rid = ev.id
+  local prompt = term_prompt(ev)
+  local cmd = term_clean(ev.command)
+  term_screen()
+  set_lines({ prompt })
+  local plen = #(prompt:gsub("%s+$", ""))
+  pcall(vim.api.nvim_buf_set_extmark, buf, ns, 0, 0, { end_col = plen, hl_group = "LtPrompt" })
+  set_cursor(0, #prompt)
+  show_cursor(0, #prompt)
+  sleep(300)
+  type_text(cmd, 0, #prompt, (#queue > 10) and 2 or TERM_TYPE_CAP)
+  clear_cursor()
+  term_add("\n")
+  local e = term_wait(rid)
+  term_open[rid] = nil
+  if not e then
+    remember(term_late, rid, cmd:match("^[^\n]*") or "")
+    term_add("[still running: its output is shown when it ends]", "LtDim")
+    dbg("terminal: stopped waiting for " .. tostring(rid))
+    sleep(400)
+    return
+  end
+  remember(term_done, rid, true)
+  local lines = term_lines(e.output)
+  local per = math.min(40, 1200 / math.max(1, #lines))
+  for _, l in ipairs(lines) do
+    term_add(l .. "\n", l:match(MORE_PAT) and "LtDim" or nil) -- printed, not typed: no sound
+    sleep(per)
+  end
+  term_status(e)
+  dbg("done terminal " .. tostring(rid))
+  sleep(500)
+end
+
+-- an end record without a scene to finish (we stopped waiting for it, or its start was never seen):
+-- its output at once as a short block, below the scene on screen if there is one
+local function do_term_block(ev)
+  local cmd = term_late[ev.ref] or ""
+  term_late[ev.ref] = nil
+  local lines = term_lines(ev.output)
+  if #lines > TERM_BLOCK_LINES then
+    local short = {}
+    for i = 1, 8 do short[#short + 1] = lines[i] end
+    short[#short + 1] = "… " .. (#lines - 11) .. " more lines …"
+    for i = #lines - 2, #lines do short[#short + 1] = lines[i] end
+    lines = short
+  end
+  if not showing_term then
+    term_screen()
+  else
+    local _, c = term_end_pos()
+    term_add(c > 0 and "\n\n" or "\n")
+  end
+  local title = cmd ~= "" and ("output of: " .. cmd)
+    or ("output of an earlier " .. (ev.shell == "powershell" and "PowerShell" or "shell") .. " command")
+  term_add(title .. "\n", "LtDim")
+  for _, l in ipairs(lines) do term_add(l .. "\n", l:match(MORE_PAT) and "LtDim" or nil) end
+  term_status(ev)
+  dbg("done terminal block " .. tostring(ev.ref))
+  sleep(600)
+end
+
+-- route a terminal record read from the events file: "queued", "kept" (stored or dropped) or "line"
+-- (show it as the one-line activity it also is)
+local function feed_terminal(ev)
+  if ev.phase == "start" then
+    local rid = ev.id
+    if not TERM_ON or type(rid) ~= "string" or rid == "" or type(ev.command) ~= "string"
+      or term_done[rid] or term_open[rid] then return "line" end
+    term_open[rid] = true
+    queue[#queue + 1] = ev
+    dbg("queued terminal " .. rid)
+    return "queued"
+  end
+  if ev.phase ~= "end" then return "line" end
+  if not TERM_ON then return "kept" end -- scenes are off: the start's one line is all there is, as before
+  local ref = ev.ref
+  if type(ref) ~= "string" or ref == "" or type(ev.output) ~= "string" then return "line" end
+  if term_skip[ref] then term_skip[ref] = nil; return "line" end
+  if term_open[ref] then term_ends[ref] = ev; return "kept" end
+  if term_done[ref] then return "kept" end -- a duplicate
+  remember(term_done, ref, true)
+  queue[#queue + 1] = ev -- late, or its start was never seen: a compact block
+  return "queued"
+end
+
+-- long queue: a queued scene (or block) becomes the one-line activity it also is
+local function term_degrade(ev)
+  if ev.phase == "start" then
+    local e = term_ends[ev.id]
+    term_open[ev.id], term_ends[ev.id] = nil, nil
+    activity(ev)
+    if e then activity(e) else remember(term_skip, ev.id, true) end
+  else
+    activity(ev)
+  end
+end
+
 -- long queue: skip ahead. Edits of one file collapse to a single silent "show the final state" step.
+-- Terminal scenes are not typed then: each becomes one activity line.
 local SKIP_OVER, QUEUE_CAP, skipped_total = 30, 200, 0
 local function skip_ahead()
   local counts, seen, out, skipped = {}, {}, {}, 0
+  local edits = {}
+  for _, ev in ipairs(queue) do
+    if ev.scene == "terminal" then term_degrade(ev) else edits[#edits + 1] = ev end
+  end
+  queue = edits
   for _, ev in ipairs(queue) do counts[ev.file] = (counts[ev.file] or 0) + 1 end
   for _, ev in ipairs(queue) do
     seen[ev.file] = (seen[ev.file] or 0) + 1
@@ -675,7 +921,24 @@ local function do_jump(ev)
   sleep(300)
 end
 
+local function process_terminal(ev)
+  silent_now = ev.quiet ~= false -- the existing rule: quiet records make no sound
+  last_activity = uv.hrtime()
+  idle_msg = DEFAULT_IDLE
+  cur = { agent = tostring(ev.agent or "?"), file = "terminal", tool = tostring(ev.tool or "") }
+  winbar()
+  local ok, err = pcall(function()
+    if ev.phase == "start" then do_terminal(ev) else do_term_block(ev) end
+  end)
+  silent_now = false
+  if ev.phase == "start" then term_open[ev.id] = nil end
+  if not ok then dbg("ERROR terminal " .. tostring(err)) end
+  last_activity = uv.hrtime()
+  processed = processed + 1
+end
+
 local function process(ev)
+  if ev.scene == "terminal" and ev.kind == "activity" then return process_terminal(ev) end
   local src = tostring(ev.source or "")
   -- sound only for a real, non-quiet edit; never for quiet / shell-derived / git-derived / skipped ones
   silent_now = not (ev.kind == "edit" and not ev.quiet) or src:find("bash", 1, true) ~= nil or src == "git"
@@ -732,7 +995,11 @@ local function push_line(line)
   if ok and type(ev) == "table" then
     if not REPLAY_CUTOFF or (tonumber(ev.ts) or 0) >= REPLAY_CUTOFF then
       if ev.kind == "activity" then
-        if type(ev.tool) == "string" and ev.tool ~= "" then activity(ev) end
+        if type(ev.tool) == "string" and ev.tool ~= "" then
+          local how = "line"
+          if ev.scene == "terminal" then how = feed_terminal(ev) end
+          if how == "line" then activity(ev) end
+        end
       elseif type(ev.file) == "string" and ev.file ~= "" and type(ev.tool) == "string" then
         queue[#queue + 1] = ev
         dbg("queued " .. tostring(ev.tool) .. " " .. tostring(ev.file))

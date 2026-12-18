@@ -66,6 +66,7 @@ You need **Python 3.7+** with no extra packages. Neovim 0.9+ is optional. Withou
 | See a scrolling diff | `cuckcoding diff` |
 | Use the built-in Python viewer | `cuckcoding --plain` |
 | Start with the key clicks muted | `cuckcoding --mute` |
+| Show shell commands as one line, not as a terminal scene (`--terminal` turns the scene back on) | `cuckcoding --no-terminal` |
 | Open a separate terminal window | `cuckcoding open` |
 | Check the installation (runs a live self-test) | `cuckcoding doctor` |
 | Empty the logs and caches | `cuckcoding clear` |
@@ -81,7 +82,9 @@ The viewer plays [recorded keystrokes](lib/cuckcoding/sounds/CREDITS.md) in shor
 
 ## What shows up
 
-Every tool call is shown. File edits (Write, Edit, NotebookEdit) are typed out with the key sounds. Everything else (reads, searches, Bash, web, subagent starts) appears as a quiet one-line activity entry without sound, labelled `main` or with the subagent’s name. Edits made by a shell command or found by the Git watcher are shown too, silently.
+Every tool call is shown. File edits (Write, Edit, NotebookEdit) are typed out with the key sounds. Everything else (reads, searches, web, subagent starts) appears as a quiet one-line activity entry without sound, labelled `main` or with the subagent’s name. Edits made by a shell command or found by the Git watcher are shown too, silently.
+
+A shell command that Claude Code runs (Bash or PowerShell) gets a **terminal scene**: the viewer switches to a terminal screen, types the command at a prompt (`project $ ` or `project PS> `), shows `running` until the command ends, then prints the output and a status line such as `[ok (1.2s)]`, `[exit 1]` or `[interrupted]`. The scene is silent and waits its turn: it never cuts into a file that is being typed. If the result doesn’t arrive within 120 seconds, or within 3 seconds while other events are waiting, the viewer moves on and shows the output later as a short block. When the viewer is far behind (more than 30 events queued), commands go back to one line each. Codex commands stay one-line entries.
 
 - **Codex** — The viewer follows local sessions in `~/.codex/sessions/` and picks up `apply_patch` edits. A shell command such as `sed -i` can change files without recording a patch.
 - **Claude Code** — The installer backs up `~/.claude/settings.json` and merges hooks with the matcher `*` for `PreToolUse` and `PostToolUse`, so every tool call is seen, in the main session and in subagents. Older, narrower cuckcoding entries are replaced. The watcher also follows subagent transcripts. Restart Claude Code if the hooks haven’t loaded. If a hook ever fails, it still exits quietly and writes the error to `~/.cuckcoding/hook-errors.log`. On Windows, Claude Code runs hook commands through Git Bash, which it needs anyway.
@@ -95,6 +98,8 @@ Claude Code’s Bash hooks compare the project before and after each command. Th
 The viewer reads edit events from `~/.cuckcoding/events.jsonl`. The colorized diff goes to `edits.log` in the same directory. On Windows the default directory is `%USERPROFILE%\.cuckcoding`. These files can contain paths and source code from multiple sessions. Check what’s visible before sharing your screen or logs.
 
 `cuckcoding clear` empties the active logs and also removes the caches (rotated `.1` copies, shell snapshots and cached file contents). Run `cuckcoding uninstall` to remove cuckcoding’s hooks, launcher and local data.
+
+For a terminal scene, the command and its output are stored in the same two files. Before that, values that look like credentials are replaced with `<redacted>` (`NAME_TOKEN=…` assignments, bearer tokens and auth headers, URLs with a password, private-key blocks, common API-key formats). The output is hidden completely when the command names a secrets file such as `.env` or prints the whole environment. A command is cut at 2,000 characters; output keeps at most 40 lines and 4,000 characters, the first and the last lines around a `… N more lines …` marker. This filter is a best effort, not a guarantee. `cuckcoding --no-terminal` turns the scene off and stops the output from being recorded; the setting is saved in `terminal.json` in the data directory, where the hook reads it too. `cuckcoding --terminal` turns it back on. `CUCKCODING_NO_TERMINAL=1` (or `0`) overrides the saved setting for the process that has it in its environment.
 
 Override paths with `CUCKCODING_HOME`, `CUCKCODING_EVENTS`, `CUCKCODING_LOG`, `CUCKCODING_CLAUDE_DIR`, `CUCKCODING_CODEX_DIR` and `CUCKCODING_NVIM`. Set `CUCKCODING_SPEED` to change the playback speed.
 
