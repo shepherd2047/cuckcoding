@@ -5,6 +5,15 @@ Event record (one JSON object per line in events.jsonl):
    "content": str}                        # Write
    "old": str, "new": str, "replace_all": bool   # Edit
 Extra keys (source, cwd) are allowed and ignored by the viewer.
+
+Every non-edit tool call is an activity record: {"kind": "activity", "quiet": true, "tool", "summary", ...}.
+A shell command additionally carries a "terminal scene" (see terminal.py); an older viewer still shows its
+one-line summary:
+  start: {"scene": "terminal", "phase": "start", "shell": "bash"|"powershell", "command": str, "id": <tool_use id>}
+  end:   {"scene": "terminal", "phase": "end", "ref": <start id>, "id": "<start id>:out", "output": str,
+          "truncated": int (omitted lines), "failed": bool, "interrupted": bool,
+          "exit": int (only when known), "ms": int (only when known), "background": true (only when so)}
+command and output are redacted and capped before they are written (terminal.clean_command / clean_output).
 """
 import os
 import re
@@ -327,7 +336,10 @@ def render_block(rec):
     agent = sanitize(rec.get("agent", "?"), "")
     stamp = time.strftime("%H:%M:%S", time.localtime(rec.get("ts") or time.time()))
     if rec.get("kind") == "activity":
-        return "%s  %s  %s  %s\n" % (stamp, agent, tool, sanitize(rec.get("summary") or "", ""))
+        head = "%s  %s  %s  %s\n" % (stamp, agent, tool, sanitize(rec.get("summary") or "", ""))
+        if rec.get("scene") == "terminal" and rec.get("phase") == "end" and isinstance(rec.get("output"), str):
+            head += "".join("    " + l + "\n" for l in lines(sanitize(rec["output"])))  # already redacted + capped
+        return head
     p = rec.get("file") or ""
     name = sanitize(short(p, rec.get("cwd") or ""), "")
     if tool == "Write":
@@ -448,6 +460,13 @@ def claim(key):
         return False
     except OSError:
         return True  # cannot claim (read-only dir...): better a duplicate than a missed event
+
+
+def claimed(key):
+    """Has somebody claimed this key (and not given it back)?"""
+    import hashlib
+    return isinstance(key, str) and os.path.exists(
+        os.path.join(claims_dir(), hashlib.sha1(key.encode("utf-8", "replace")).hexdigest()[:32]))
 
 
 def unclaim(key):
@@ -607,6 +626,9 @@ def redact(rec):
         if sm != rec["summary"]:
             r = dict(r) if r is rec else r
             r["summary"] = sm
+    if rec.get("scene") == "terminal":  # whoever built the record: command and output never leave uncleaned
+        from . import terminal
+        r = terminal.clean_rec(dict(r) if r is rec else r)
     return r
 
 
@@ -638,9 +660,37 @@ _SECRET_RE = re.compile(
     r"|://[^/\s:@]+:[^/\s@]+@)")
 
 
+# Wider net for shell commands and their output (multi-line text): whole private-key blocks, `NAME=value` and
+# `NAME: value` where the name looks like a credential (env assignments, `cat .env`-style lines, JSON / YAML
+# keys) and HTTP auth headers. _SECRET_RE / _CONTENT_SECRET_RE then catch tokens by their shape.
+REDACTED = "<redacted>"
+_KEY_BLOCK_RE = re.compile(
+    r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----.*?"
+    r"(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|\Z)", re.S)
+_SECRET_NAME = (r"(?:TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|(?<=_)PWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|SIGNING_?KEY"
+                r"|ENCRYPTION_?KEY|AUTH|CREDENTIALS?|COOKIE|SESSION_?ID|DSN|DATABASE_URL|CONNECTION_?STRING)")
+_SECRET_VALUE = r"""(?!<redacted>)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"']\S*)"""
+_ASSIGN_RE = re.compile(
+    r"(?i)((?<![A-Z0-9])[A-Z0-9_.\-]*" + _SECRET_NAME + r"[A-Z0-9_]*[\"']?[ \t]*=[ \t]*)" + _SECRET_VALUE
+    + r"|((?<![A-Z0-9])[A-Z0-9_.\-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY)"
+    + r"[\"']?[ \t]*:[ \t]*)" + _SECRET_VALUE
+    + r"|(\b(?:Proxy-)?Authorization[ \t]*:[ \t]*|\b(?:Set-)?Cookie[ \t]*:[ \t]*)(?!<redacted>)[^\s\"'][^\r\n\"']*")
+
+
+def redact_text(s):
+    """Replace everything that looks like a credential in (multi-line) text with <redacted>. The name of an
+    assignment stays readable (`API_KEY=<redacted>`), its value goes. Running it twice changes nothing."""
+    s = s if isinstance(s, str) else ("" if s is None else str(s))
+    if not s:
+        return s
+    s = _KEY_BLOCK_RE.sub(REDACTED, s)
+    s = _ASSIGN_RE.sub(lambda m: (m.group(1) or m.group(2) or m.group(3)) + REDACTED, s)
+    s = _SECRET_RE.sub(lambda m: m.group(0) if m.group(0).endswith("=" + REDACTED) else REDACTED, s)
+    return _CONTENT_SECRET_RE.sub(REDACTED, s)
+
+
 def _one_line(s, n=SUMMARY_MAX):
-    s = _SECRET_RE.sub("<redacted>", str(s or ""))
-    s = _CONTENT_SECRET_RE.sub("<redacted>", s)
+    s = redact_text(str(s or ""))
     s = sanitize(s, "")
     s = " ".join(s.split())
     return s if len(s) <= n else s[:n - 1] + "\u2026"

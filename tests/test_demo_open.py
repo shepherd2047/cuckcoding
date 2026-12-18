@@ -15,8 +15,15 @@ class DemoTests(Sandbox):
         d = os.path.join(self.tmp, "dd")
         os.makedirs(d)
         events, files = demo.build(d)
-        self.assertEqual([e["tool"] for e in events], ["Write", "Edit", "Edit"])
+        self.assertEqual([e["tool"] for e in events], ["Write", "Bash", "Bash", "Edit", "Edit"])
         self.assertTrue(all(e["agent"] == "cuckcoding demo" for e in events))
+        start, end = events[1:3]  # one terminal scene between the Write and the edits
+        self.assertEqual((start["kind"], start["scene"], start["phase"], start["shell"]),
+                         ("activity", "terminal", "start", "bash"))
+        self.assertEqual((end["scene"], end["phase"], end["ref"], end["id"]),
+                         ("terminal", "end", start["id"], start["id"] + ":out"))
+        self.assertTrue(start["command"] and start["summary"] and end["output"] and end["summary"])
+        events = [e for e in events if e["kind"] == "edit"]
         text = events[0]["content"]
         self.assertIn('return f"Hello, {name}!"', text)
         for edit in events[1:]:
@@ -29,7 +36,7 @@ class DemoTests(Sandbox):
         with open(files[0], encoding="utf-8") as f:
             self.assertEqual(f.read(), text)
 
-    def test_scripted_duration_12_to_18_seconds(self):
+    def test_scripted_duration_within_the_demo_limits(self):
         import io
         import time
         from cuckcoding import plain
@@ -53,7 +60,7 @@ class DemoTests(Sandbox):
                           size=lambda: (80, 24), sleep=fake_sleep, getkey=lambda: None, rng=random.Random(seed))
                 t = clock[0] - 1000.0
                 print("plain demo seconds", seed, round(t, 2))
-                self.assertTrue(12 <= t <= 18, t)
+                self.assertTrue(demo.MIN_SECONDS <= t <= demo.MAX_SECONDS, t)
         finally:
             plain.time = real
 

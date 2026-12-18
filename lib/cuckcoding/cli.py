@@ -509,7 +509,7 @@ def cmd_print(args):
 
 def clear_targets():
     """Everything cuckcoding keeps in the data dir that is derived from your agent's work (files and dirs).
-    Not settings (sound.json, adapters, manifest, marker, first_run_done)."""
+    Not settings (sound.json, terminal.json, adapters, manifest, marker, first_run_done)."""
     d = common.data_dir()
     files = [common.events_path(), common.log_path(), common.seen_path(), common.watchlist_path(),
              common.watch_dirs_path(), common.hook_errors_path(), common.hook_debug_path(),
@@ -548,7 +548,7 @@ def main(argv):
         from . import viewer
         return viewer.typing([])
     if argv[0] in ("-h", "--help", "help"):
-        print("usage: cuckcoding [--replay N | open | demo | --no-demo | --plain | --mute | diff [--replay N] | clear | stop | doctor | update [--check] [--ref REF] | uninstall | watch-git DIR | version]")
+        print("usage: cuckcoding [--replay N | open | demo | --no-demo | --plain | --mute | --no-terminal | --terminal | diff [--replay N] | clear | stop | doctor | update [--check] [--ref REF] | uninstall | watch-git DIR | version]")
         return 0
     c, rest = argv[0], argv[1:]
     if c in ("prepare-codex-panel-demo", "_launch-codex-panel-demo"):
@@ -559,7 +559,7 @@ def main(argv):
     if c in ("diff",):
         from . import viewer
         return viewer.diff(rest)
-    if c in ("type", "--replay", "--no-demo", "--plain", "--dir", "--mute"):
+    if c in ("type", "--replay", "--no-demo", "--plain", "--dir", "--mute", "--no-terminal", "--terminal"):
         from . import viewer
         return viewer.typing(argv[1:] if c == "type" else argv)
     if c == "demo":

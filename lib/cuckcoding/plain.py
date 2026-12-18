@@ -14,6 +14,7 @@ import shutil
 import unicodedata
 
 from . import common
+from . import terminal
 
 ESC = "\033"
 RESET = ESC + "[0m"
@@ -26,6 +27,11 @@ C_COM = ESC + "[90m"
 C_STR = ESC + "[32m"
 C_KW = ESC + "[35m"
 C_NUM = ESC + "[33m"
+C_PROMPT = ESC + "[1;32m"  # terminal scene: the prompt
+C_DIM = ESC + "[90m"       # ...the "running" line, the "N more lines" marker, a late block's title
+C_OK = ESC + "[32m"        # ...the status line
+C_FAIL = ESC + "[31m"
+C_WARN = ESC + "[33m"
 
 FAST = set("if end local return def the function then do for in and or not else elseif nil true false let const var fn is of to a an it as on at be".split())
 KEYWORDS = set("""def class return if elif else for while import from as with try except finally raise lambda yield pass break continue
@@ -158,6 +164,17 @@ def lf(s):
 
 
 SKIP_OVER = 30   # more queued edits than this: skip ahead
+# Terminal scene (a shell command typed at a prompt). After the command is typed the scene waits for its end
+# record; it stops waiting after TERM_WAIT_MAX seconds, or after TERM_WAIT_BUSY seconds once something else is
+# queued behind it (the queue is never blocked by a long-running command). Both count viewer time, which
+# CUCKCODING_SPEED scales like every other pause. The output of a scene that was left like that, or whose
+# start was never seen, is shown later, in queue order, as a compact block.
+TERM_WAIT_MAX = 120.0
+TERM_WAIT_BUSY = 3.0
+TERM_POLL_MS = 150       # how often a waiting scene looks for new events
+TERM_BLOCK_LINES = 12    # output lines in a compact block (the first 8 and the last 3 around a marker)
+TERM_TYPE_CAP = 8        # seconds at most for typing a command
+TERM_REMEMBER = 500      # ids remembered for pairing late records
 QUEUE_CAP = 200  # after collapsing per file, never keep more than this many
 MAX_READ = 8 * 1024 * 1024
 
@@ -186,6 +203,21 @@ def short_path(p):
     if h and (q == h or q.startswith(h + "/")):
         return "~" + q[len(h):]
     return p
+
+
+def term_prompt(ev):
+    """`proj $ ` (bash) / `proj PS> ` (powershell): the cwd's short name, then the shell's prompt."""
+    cwd = ev.get("cwd") if isinstance(ev.get("cwd"), str) else ""
+    name = common.sanitize(os.path.basename(cwd.replace("\\", "/").rstrip("/")), keep="")
+    if len(name) > 24:
+        name = name[:23] + "…"
+    return (name + " " if name else "") + ("PS> " if ev.get("shell") == "powershell" else "$ ")
+
+
+def _remember(d, key, value=True):
+    d[key] = value
+    while len(d) > TERM_REMEMBER:
+        d.pop(next(iter(d)))
 
 
 def header_text(agent, file, tool, queue, width):
@@ -227,6 +259,15 @@ class Viewer:
         self.shown_file = None
         self.last_frame = []
         self.processed = 0
+        self.term = False        # the screen shows a terminal scene (no syntax colors; term_marks instead)
+        self.term_marks = []     # (start, end, color) ranges of the scene text
+        self.term_on = terminal.enabled()
+        self.term_open = {}      # start id -> True: scenes queued or playing, their end record is expected
+        self.term_ends = {}      # start id -> end record that arrived for one of those
+        self.term_late = {}      # start id -> command: scenes we stopped waiting for (their end comes as a block)
+        self.term_skip = {}      # start id -> True: scenes shown as one line (skip-ahead): so is their end
+        self.term_done = {}      # start id -> True: the end was already shown (a start arriving now is one line)
+        self.poll = None         # set by run(): reads new events; a waiting scene calls it
 
     # -- time / keys
     def sleep(self, ms):
@@ -282,10 +323,15 @@ class Viewer:
         text = self.text
         col = [""] * len(text)
         off = 0
-        for ln in text.split("\n"):
-            for k, c in enumerate(colorize(ln)):
-                col[off + k] = c
-            off += len(ln) + 1
+        if self.term:  # a terminal: no syntax colors, only the scene's own (prompt, status line...)
+            for s0, e0, st in self.term_marks:
+                for x in range(max(0, s0), min(e0, len(text))):
+                    col[x] = st
+        else:
+            for ln in text.split("\n"):
+                for k, c in enumerate(colorize(ln)):
+                    col[off + k] = c
+                off += len(ln) + 1
         style = {}
         if self.mark:
             s, e, st = self.mark
@@ -360,6 +406,8 @@ class Viewer:
         self.text = text
         self.mark = None
         self.pos = 0
+        self.term = False
+        self.term_marks = []
 
     def type_text(self, new, cap=12):
         q = len(self.queue)
@@ -489,6 +537,167 @@ class Viewer:
         self.draw()
         self.sleep(300)
 
+    # -- terminal scene
+    def feed(self, ev):
+        """One record read from events.jsonl -> the queue (edits, terminal scenes) or the activity log.
+        Returns "activity", "queued" or None (ignored)."""
+        if ev.get("kind") == "activity":
+            if not (isinstance(ev.get("tool"), str) and ev["tool"]):
+                return None
+            if ev.get("scene") == "terminal":
+                how = self.feed_terminal(ev)
+                if how != "line":
+                    return how
+            self.activity(ev)
+            return "activity"
+        if isinstance(ev.get("file"), str) and ev["file"] and isinstance(ev.get("tool"), str):
+            self.queue.append(ev)
+            return "queued"
+        return None
+
+    def feed_terminal(self, ev):
+        """Route a terminal record: "queued" (a scene or a compact block waits its turn in the queue), None
+        (kept for a scene, or dropped) or "line" (show it as the one-line activity it also is)."""
+        phase = ev.get("phase")
+        if phase == "start":
+            rid = ev.get("id")
+            if not self.term_on or not isinstance(rid, str) or not rid or not isinstance(ev.get("command"), str) \
+                    or rid in self.term_done or rid in self.term_open:
+                return "line"
+            self.term_open[rid] = True
+            self.queue.append(ev)
+            return "queued"
+        if phase != "end":
+            return "line"
+        if not self.term_on:
+            return None  # scenes are off: the start's one line is all there is, as before
+        ref = ev.get("ref")
+        if not isinstance(ref, str) or not ref or not isinstance(ev.get("output"), str):
+            return "line"
+        if self.term_skip.pop(ref, None):
+            return "line"
+        if ref in self.term_open:
+            self.term_ends[ref] = ev  # its scene is queued or waiting right now
+            return None
+        if ref in self.term_done:
+            return None  # a duplicate
+        _remember(self.term_done, ref)
+        self.queue.append(ev)  # late (we stopped waiting) or its start was never seen: a compact block
+        return "queued"
+
+    def term_add(self, s, color=""):
+        """Append text to the scene (the view follows the end)."""
+        a = len(self.text)
+        self.text += s
+        self.pos = len(self.text)
+        if color and s.strip("\n"):
+            self.term_marks.append((a, a + len(s.rstrip("\n")), color))
+
+    def term_status(self, end):
+        color = C_WARN if end.get("interrupted") is True or end.get("background") is True else \
+            C_FAIL if end.get("failed") is True or end.get("exit") not in (None, 0) else C_OK
+        self.term_add("[%s]" % terminal.status_text(end), color)
+
+    def term_wait(self, rid):
+        """Show "running" until the scene's end record is here -> that record, or None when we stop waiting
+        (TERM_WAIT_MAX seconds, or TERM_WAIT_BUSY seconds with other events queued behind)."""
+        base, marks = self.text, list(self.term_marks)
+        waited = 0.0  # ms of viewer time
+        k = 0
+        while True:
+            self.text, self.term_marks = base, list(marks)
+            self.pos = len(base)
+            end = self.term_ends.pop(rid, None)
+            if end is not None and k:
+                return end
+            if end is None and k and (waited > TERM_WAIT_MAX * 1000 or (waited > TERM_WAIT_BUSY * 1000 and self.queue)):
+                return None
+            self.term_add("running" + "." * (k % 4), C_DIM)
+            self.draw()
+            if end is not None:  # already here (replay, a fast command): still one beat of "running"
+                self.term_ends[rid] = end
+                self.sleep(250)
+            else:
+                self.sleep(TERM_POLL_MS)
+                waited += TERM_POLL_MS
+                if self.poll:
+                    self.poll()
+            k += 1
+
+    def do_terminal(self, ev):
+        """A shell command acted out: prompt, the command typed, "running", the output line by line (no
+        typing, no sound), a status line."""
+        rid = ev["id"]
+        prompt = term_prompt(ev)
+        cmd = lf(ev.get("command") or "")
+        self.show_text(prompt, None)
+        self.term = True
+        self.term_marks = [(0, len(prompt.rstrip()), C_PROMPT)]
+        self.pos = len(self.text)
+        self.show_cursor = True
+        self.draw()
+        self.sleep(300)
+        self.type_text(cmd, cap=TERM_TYPE_CAP)
+        self.term_add("\n")
+        self.show_cursor = False
+        try:
+            end = self.term_wait(rid)
+        finally:
+            self.term_open.pop(rid, None)
+        if end is None:
+            _remember(self.term_late, rid, cmd.split("\n", 1)[0])
+            self.term_add("[still running: its output is shown when it ends]", C_DIM)
+            self.draw()
+            self.sleep(400)
+            return
+        _remember(self.term_done, rid)
+        out = lf(end.get("output") or "")
+        ls = out.split("\n") if out else []
+        per = min(40, 1200 / max(1, len(ls)))
+        for ln in ls:
+            self.term_add(ln + "\n", C_DIM if terminal._MORE_RE.match(ln) else "")
+            self.draw()
+            self.sleep(per)
+        self.term_status(end)
+        self.draw()
+        self.sleep(500)
+
+    def do_term_block(self, ev):
+        """An end record without a scene to finish (we stopped waiting for it, or its start was never seen):
+        its output at once as a short block, below the scene on screen if there is one."""
+        cmd = self.term_late.pop(ev.get("ref"), "")
+        ls = lf(ev.get("output") or "").split("\n") if ev.get("output") else []
+        if len(ls) > TERM_BLOCK_LINES:
+            ls = ls[:8] + ["… %d more lines …" % (len(ls) - 11)] + ls[-3:]
+        if not self.term or self.idle:
+            self.show_text("", None)
+            self.term = True
+        elif self.text:
+            self.term_add("\n\n" if not self.text.endswith("\n") else "\n")
+        self.show_cursor = False
+        title = "output of: " + cmd if cmd else "output of an earlier %s command" % \
+            ("PowerShell" if ev.get("shell") == "powershell" else "shell")
+        self.term_add(title + "\n", C_DIM)
+        for ln in ls:
+            self.term_add(ln + "\n", C_DIM if terminal._MORE_RE.match(ln) else "")
+        self.term_status(ev)
+        self.draw()
+        self.sleep(600)
+
+    def term_degrade(self, ev):
+        """Long queue: a queued scene (or block) becomes the one-line activity it also is."""
+        if ev.get("phase") == "start":
+            rid = ev.get("id")
+            self.term_open.pop(rid, None)
+            end = self.term_ends.pop(rid, None)
+            self.activity(ev)
+            if end is not None:
+                self.activity(end)
+            else:
+                _remember(self.term_skip, rid)
+        else:
+            self.activity(ev)
+
     def activity(self, ev):
         """Quiet activity: one compact line, no typing, no sound."""
         line = "%s  %s  %s  %s" % (time.strftime("%H:%M:%S", time.localtime(ev.get("ts") or time.time())),
@@ -502,6 +711,11 @@ class Viewer:
     def skip_ahead(self):
         """Long queue: edits of the same file collapse to one "show the final state" step; returns how many
         queued edits were skipped (also shown in the header for a few seconds)."""
+        scenes = [ev for ev in self.queue if ev.get("scene") == "terminal"]
+        if scenes:  # terminal scenes are not typed when we are this far behind: one activity line each
+            self.queue = [ev for ev in self.queue if ev.get("scene") != "terminal"]
+            for ev in scenes:
+                self.term_degrade(ev)
         counts = {}
         for ev in self.queue:
             counts[str(ev.get("file"))] = counts.get(str(ev.get("file")), 0) + 1
@@ -526,6 +740,22 @@ class Viewer:
         return skipped
 
     def process(self, ev):
+        if ev.get("scene") == "terminal" and ev.get("kind") == "activity":
+            self.cur = (common.sanitize(ev.get("agent") or "?", keep=""), "terminal",
+                        common.sanitize(ev.get("tool") or "", keep=""))
+            self.idle_msg = self.default_idle
+            self.silent = ev.get("quiet") is not False  # the existing rule: quiet records make no sound
+            try:
+                if ev.get("phase") == "start":
+                    self.do_terminal(ev)
+                else:
+                    self.do_term_block(ev)
+            except Quit:
+                raise
+            except Exception:
+                pass
+            self.processed += 1
+            return
         if ev.get("kind") == "activity":
             return self.activity(ev)
         self.cur = tuple(common.sanitize(ev.get(k) or d, keep="") for k, d in (("agent", "?"), ("file", ""), ("tool", "")))
@@ -572,6 +802,33 @@ def run(events_path=None, replay=None, banner=None, until_idle=False, speed=None
         offset = 0
     partial = ""
     last_act = time.monotonic()
+
+    def read_new():
+        """Read what was appended to the events file and hand each record to the viewer."""
+        nonlocal offset, partial, last_act
+        try:
+            size_now = os.path.getsize(path)
+        except OSError:
+            size_now = 0
+        if size_now < offset:
+            offset, partial = 0, ""
+        if size_now > offset:
+            with open(path, "rb") as f:
+                f.seek(offset)
+                data = f.read(size_now - offset)
+            offset += len(data)
+            lines = (partial + data.decode("utf-8", "replace")).split("\n")
+            partial = lines.pop()
+            for l in lines:
+                try:
+                    ev = json.loads(l)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict) or (cutoff is not None and (ev.get("ts") or 0) < cutoff):
+                    continue
+                if v.feed(ev) == "activity":
+                    last_act = time.monotonic()
+    v.poll = read_new
     v.show_idle()
     last_tick = time.monotonic()
     try:
@@ -583,32 +840,7 @@ def run(events_path=None, replay=None, banner=None, until_idle=False, speed=None
                     tick()  # e.g. bring a crashed watcher back
                 except Exception:
                     pass
-            try:
-                size_now = os.path.getsize(path)
-            except OSError:
-                size_now = 0
-            if size_now < offset:
-                offset, partial = 0, ""
-            if size_now > offset:
-                with open(path, "rb") as f:
-                    f.seek(offset)
-                    data = f.read(size_now - offset)
-                offset += len(data)
-                lines = (partial + data.decode("utf-8", "replace")).split("\n")
-                partial = lines.pop()
-                for l in lines:
-                    try:
-                        ev = json.loads(l)
-                    except ValueError:
-                        continue
-                    if not isinstance(ev, dict) or (cutoff is not None and (ev.get("ts") or 0) < cutoff):
-                        continue
-                    if ev.get("kind") == "activity":
-                        if isinstance(ev.get("tool"), str) and ev["tool"]:
-                            v.activity(ev)
-                            last_act = time.monotonic()
-                    elif isinstance(ev.get("file"), str) and ev["file"] and isinstance(ev.get("tool"), str):
-                        v.queue.append(ev)
+            read_new()
             if len(v.queue) > SKIP_OVER:
                 v.skip_ahead()
             if v.queue:

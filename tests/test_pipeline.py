@@ -15,6 +15,7 @@ from helpers import Sandbox, LIB, symlink_or_skip
 MATRIX = [
     ("Agent", {"description": "Fix thing", "model": "sonnet", "prompt": "do it"}),
     ("Bash", {"command": "ls -la", "description": "list"}),
+    ("PowerShell", {"command": "Get-ChildItem", "description": "list"}),
     ("Edit", {"file_path": "/w/a.py", "old_string": "a", "new_string": "b", "replace_all": False}),
     ("Monitor", {"command": "tail -f x", "description": "watch", "timeout_ms": 1000}),
     ("Read", {"file_path": "/w/a.py", "limit": 10}),
@@ -38,6 +39,7 @@ MATRIX = [
     ("FrobnicateTool", {"weird": {"nested": [1, 2]}, "x": "y"}),
 ]
 EDIT_NAMES = {"Edit", "Write", "NotebookEdit", "MultiEdit"}
+SHELL_NAMES = {"Bash", "PowerShell"}  # shown as a terminal scene: a start and an end record
 
 
 def tr(tid, error=False, text="ok"):
@@ -126,8 +128,9 @@ class TranscriptPaths(Base):
         self.write(os.path.join(sub, "agent-bbb222.jsonl"), tu("toolu_n1", "Bash", {"command": "echo hi"}))
         self.poll(2)
         ev = self.events()
-        self.assertEqual(len(ev), 1)
-        self.check_activity(ev[0], "sub:deep one [bbb222]", "Bash")
+        self.assertEqual([e["id"] for e in ev], ["toolu_n1", "toolu_n1:out"])  # a command: start + end
+        for e in ev:
+            self.check_activity(e, "sub:deep one [bbb222]", "Bash")
 
     def test_background_agent_meta_agenttype_only(self):
         sub = os.path.join(self.proj, "sess", "subagents")
@@ -162,7 +165,8 @@ class TranscriptPaths(Base):
         self.write(os.path.join(self.proj, "s.jsonl"), tu("toolu_ng", "Bash", {"command": "pwd"}, cwd="/definitely/not/git"))
         self.poll(2)
         ev = self.events()
-        self.assertEqual((len(ev), ev[0]["cwd"], ev[0]["summary"]), (1, "/definitely/not/git", "pwd"))
+        self.assertEqual((len(ev), ev[0]["cwd"], ev[0]["summary"]), (2, "/definitely/not/git", "pwd"))
+        self.assertEqual((ev[1]["cwd"], ev[1]["ref"]), ("/definitely/not/git", "toolu_ng"))
 
     def test_claude_config_dir(self):
         cfg = os.path.join(self.tmp, "custom-claude")
@@ -219,6 +223,7 @@ class Matrix(Base):
         by = {}
         for e in evs:
             by.setdefault(e["id"].split("#")[0], []).append(e)
+        shells = 0
         for tid, name, inp in self.calls():
             es = by.get(tid)
             self.assertIsNotNone(es, name)
@@ -231,7 +236,15 @@ class Matrix(Base):
                 self.assertEqual((e["kind"], e["quiet"], e["tool"]), ("activity", True, name))
                 self.assertTrue(e["summary"], name)
                 self.assertLessEqual(len(e["summary"]), 160)
-        self.assertEqual(len(by), len(MATRIX))
+                if name in SHELL_NAMES:  # a terminal scene: this start record plus exactly one end record
+                    shells += 1
+                    self.assertEqual((e.get("scene"), e.get("phase")), ("terminal", "start"), name)
+                    ends = by.get(tid + ":out")
+                    self.assertEqual(len(ends or []), 1, name)
+                    self.assertEqual((ends[0]["kind"], ends[0]["phase"], ends[0]["ref"]), ("activity", "end", tid))
+                else:
+                    self.assertNotIn("scene", e, name)
+        self.assertEqual(len(by), len(MATRIX) + shells)
 
     def test_transcript_matrix(self):
         self.write(os.path.join(self.proj, "m.jsonl"), "".join(tu(t, n, i) for t, n, i in self.calls()))
@@ -276,22 +289,27 @@ class Dedupe(Base):
             self.hook("PreToolUse", name, inp, tid=tid)
             self.hook("PostToolUse", name, inp, tid=tid)
 
+    ONCE = ["toolu_x_Bash", "toolu_x_Bash:out", "toolu_x_Edit#0"]  # the edit; the command's start and end
+
+    def ids(self):
+        return sorted(e["id"] for e in self.events())
+
     def test_hook_only(self):
         for name, inp in (self.EDIT, self.ACT):
             self.fire(name, inp, "toolu_x_" + name)
-        self.assertEqual(len(self.events()), 2)
+        self.assertEqual(self.ids(), self.ONCE)
 
     def test_transcript_only(self):
         self.write(os.path.join(self.proj, "s.jsonl"), tu("toolu_x_Edit", *self.EDIT) + tu("toolu_x_Bash", *self.ACT))
         self.poll(3)
-        self.assertEqual(len(self.events()), 2)
+        self.assertEqual(self.ids(), self.ONCE)
 
     def test_hook_then_transcript(self):
         for name, inp in (self.EDIT, self.ACT):
             self.fire(name, inp, "toolu_x_" + name)
         self.write(os.path.join(self.proj, "s.jsonl"), tu("toolu_x_Edit", *self.EDIT) + tu("toolu_x_Bash", *self.ACT))
         self.poll(3)
-        self.assertEqual(len(self.events()), 2)
+        self.assertEqual(self.ids(), self.ONCE)
 
     def test_transcript_then_hook(self):
         # the transcript line is written BEFORE the tool runs, so this is the common order for slow tools
@@ -299,7 +317,7 @@ class Dedupe(Base):
         self.poll(3)
         for name, inp in (self.EDIT, self.ACT):
             self.fire(name, inp, "toolu_x_" + name)
-        self.assertEqual(len(self.events()), 2)
+        self.assertEqual(self.ids(), self.ONCE)
 
     def test_identical_content_different_ids_stay_two(self):
         for order in ("hook", "transcript", "both"):
@@ -309,7 +327,9 @@ class Dedupe(Base):
                 self.write(os.path.join(self.proj, "%s.jsonl" % order),
                            "".join(tu("toolu_%s_%d" % (order, k), *self.ACT) for k in range(2)))
                 self.poll(3)
-            self.assertEqual(len(self.by_id("toolu_%s_" % order)), 2, order)
+            self.assertEqual(sorted(e["id"] for e in self.by_id("toolu_%s_" % order)),
+                             ["toolu_%s_0" % order, "toolu_%s_0:out" % order,
+                              "toolu_%s_1" % order, "toolu_%s_1:out" % order], order)
 
     def test_identical_edits_different_ids_stay_two(self):
         self.write(os.path.join(self.proj, "s.jsonl"), tu("toolu_e1", *self.EDIT) + tu("toolu_e2", *self.EDIT))
@@ -336,6 +356,7 @@ class Dedupe(Base):
                    + tu("toolu_f2", "Bash", {"command": "make"}))
         self.poll(3)
         self.assertEqual(len(self.events()), 2)
+        self.assertTrue(all("scene" not in e for e in self.events()))  # no id: the plain line, and no end record
         self.hook("PostToolUse", "Edit", self.EDIT[1], tid=None)
         self.write(os.path.join(self.proj, "s.jsonl"), tu("toolu_f3", *self.EDIT), "a")
         self.poll(3)
