@@ -9,6 +9,9 @@ is never shown as applied).
 
 Edit-type tools (Edit/Write/MultiEdit/NotebookEdit) -> typing events (with sound);
 every other tool -> a quiet "activity" event: {"kind": "activity", "tool", "summary", "agent", "quiet": true}.
+A shell command (Bash, PowerShell) is an activity event that also opens a terminal scene (terminal.py): a start
+record when the call is seen (id = tool_use id) and an end record with the output when its result is seen
+(id = "<tool_use id>:out"). Hook and transcript claim both ids, so there is exactly one of each.
 """
 import os
 import sys
@@ -18,6 +21,7 @@ import datetime
 import traceback
 
 from . import common
+from . import terminal
 from .watch import FollowAdapter, log_error
 
 PEND_MAX = 500        # edits waiting for their tool_result, per transcript
@@ -176,6 +180,8 @@ def handle(d, now=None):
 def _emit_tool(d, ev, tool, ti, tid, agent, cwd, now):
     pre = ev == "PreToolUse"
     post = ev in ("PostToolUse", "PostToolUseFailure")
+    if tid and terminal.shell_of(tool) and terminal.enabled():
+        return _emit_terminal(d, ev, tool, ti, tid, agent, cwd, now)  # without an id: one line, as before
     ckey = common.content_key(d.get("session_id"), tool, ti)
     recs = common.events_from_tool(tool, ti, agent, now, cwd, "claude-hook")
     if recs[0].get("kind") != "activity":
@@ -188,6 +194,26 @@ def _emit_tool(d, ev, tool, ti, tid, agent, cwd, now):
     elif post and not tid:
         return  # no id to pair Pre with Post: the PreToolUse payload already reported it
     emit_claimed(recs, tid, ckey)
+
+
+def _emit_terminal(d, ev, tool, ti, tid, agent, cwd, now):
+    """A shell command with a tool_use id: the start record when the call is first seen (normally PreToolUse)
+    and the end record from PostToolUse / PostToolUseFailure. Each is claimed by its own id, so the transcript
+    follower and the hook together emit exactly one start and one end."""
+    recs = []
+    if common.claim(tid):
+        recs.append(dict(terminal.start_rec(tool, ti, agent, now, cwd, "claude-hook"), id=tid))
+    if ev in ("PostToolUse", "PostToolUseFailure") and common.claim(terminal.out_id(tid)):
+        if ev == "PostToolUseFailure":  # no tool_response: {"error": "Exit code N\n<output>", "is_interrupt": bool}
+            code, out = terminal.split_exit(d.get("error") if isinstance(d.get("error"), str) else "")
+            f = {"output": out, "exit": code, "failed": True, "interrupted": d.get("is_interrupt") is True}
+        else:                           # {"stdout", "stderr", "interrupted", ...}: no exit code in the payload
+            f = terminal.from_response(d.get("tool_response")) or {}
+        recs.append(dict(terminal.end_rec(tool, ti, agent, now, tid, cwd, "claude-hook", ms=d.get("duration_ms"), **f),
+                         id=terminal.out_id(tid)))
+    if recs:
+        common.emit(recs)
+    return recs
 
 
 def write_status(ev, tool, ms):
@@ -282,14 +308,15 @@ class ClaudeAdapter(FollowAdapter):
     def parse(self, path, lines, ctx):
         out = []
         pend = ctx.setdefault("pend", {})  # tool_use id -> (time, [edit records]) waiting for the result
+        term = ctx.setdefault("term", {})  # tool_use id -> shell command waiting for its result (terminal scene)
         for ln in lines:
             try:
-                self._line(path, ln, pend, out)
+                self._line(path, ln, pend, out, term)
             except Exception as e:
                 log_error("claude: %s: %s" % (os.path.basename(path), e))
         return out
 
-    def _line(self, path, ln, pend, out):
+    def _line(self, path, ln, pend, out, term=None):
         if not ln:
             return
         if ln[:1] == "﻿":
@@ -309,6 +336,8 @@ class ClaudeAdapter(FollowAdapter):
             for b in c:
                 if isinstance(b, dict) and b.get("type") == "tool_result":
                     self._result(pend, b.get("tool_use_id"), bool(b.get("is_error")), out)
+                    if term:
+                        self._term_result(term, b, d, out)
             return
         if d.get("type") != "assistant":
             return
@@ -320,8 +349,18 @@ class ClaudeAdapter(FollowAdapter):
                     and b.get("name") and isinstance(b.get("id"), str) and b.get("id")):
                 continue
             inp = b.get("input") if isinstance(b.get("input"), dict) else {}
-            recs = common.events_from_tool(b["name"], inp, lab, ts, cwd, "claude-transcript")
             ck = common.content_key(d.get("sessionId"), b["name"], inp)
+            if term is not None and terminal.shell_of(b["name"]) and terminal.enabled():
+                r = terminal.start_rec(b["name"], inp, lab, ts, cwd, "claude-transcript")
+                r["id"], r["_ck"] = b["id"], ck
+                out.append(r)
+                if len(term) >= PEND_MAX:
+                    term.pop(next(iter(term)))
+                cmd = inp.get("command")
+                term[b["id"]] = (time.time(), b["name"], cmd[:terminal.CMD_MAX * 4] if isinstance(cmd, str) else "",
+                                 lab, cwd, parse_ts(d.get("timestamp") or ""))
+                continue
+            recs = common.events_from_tool(b["name"], inp, lab, ts, cwd, "claude-transcript")
             edits = []
             for i, r in enumerate(recs):
                 if r.get("kind") == "activity":
@@ -349,16 +388,40 @@ class ClaudeAdapter(FollowAdapter):
         a["id"], a["_ck"] = tid + "!", None
         out.append(a)
 
+    def _term_result(self, term, b, d, out):
+        """The tool_result of a shell command -> the end record of its terminal scene."""
+        tid = b.get("tool_use_id")
+        item = term.pop(tid, None) if isinstance(tid, str) else None
+        if not item:
+            return
+        _t, tool, cmd, lab, cwd, ts0 = item
+        failed = bool(b.get("is_error"))
+        f = None if failed else terminal.from_response(d.get("toolUseResult"))
+        if f is None:  # a failure, or a transcript without toolUseResult: the block's own text
+            text = terminal.content_text(b.get("content"))
+            code, rest = terminal.split_exit(text) if failed else (None, text)
+            f = {"output": rest, "exit": code, "failed": failed,
+                 "interrupted": failed and text.lstrip().startswith(("[Request interrupted", "[Tool call interrupted"))}
+        ts1 = parse_ts(d.get("timestamp") or "") if isinstance(d.get("timestamp"), str) else None
+        ms = (ts1 - ts0) * 1000 if ts0 and ts1 and ts1 >= ts0 else None
+        r = terminal.end_rec(tool, {"command": cmd}, lab, ts1 or time.time(), tid, cwd, "claude-transcript", ms=ms, **f)
+        r["id"], r["_ck"] = terminal.out_id(tid), None
+        out.append(r)
+
     def tick(self, ctx):
-        pend = ctx.get("pend")
-        if pend:
-            now = time.time()
-            for k in [k for k, (t, _r) in pend.items() if now - t > PEND_TTL]:
-                del pend[k]
+        now = time.time()
+        for name in ("pend", "term"):
+            waiting = ctx.get(name)
+            if waiting:
+                for k in [k for k, v in waiting.items() if now - v[0] > PEND_TTL]:
+                    del waiting[k]
         return []
 
     def accept(self, rec, rid=None):
         ck = rec.pop("_ck", None)
+        if rec.get("scene") == "terminal" and rec.get("phase") == "end" and not common.claimed(rec.get("ref")):
+            return False  # no start record exists under this id (e.g. a hook without tool_use_id reported the
+            #               command as one plain line): no end record either, rather than guessing a pairing
         if rid and not common.claim(rid):
             return False
         if ck and not common.claim_content(ck + "|T"):
